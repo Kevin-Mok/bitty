@@ -84,6 +84,7 @@ All planned Bitty commands below remain unverified until implementation.
 | `tmux` | `app/tmux.blood`, `app/input.blood`, `app/clipboard.blood`, `tests/tmux.sh` | Existing tmux bindings and custom copy behavior survive | `feat: preserve tmux keyboard workflows` |
 | `graphics` | `app/images.blood`, `app/session.blood`, `app/render.blood`, `native/png.c` | Banger PNG fixtures transmit, display, resize, hide and free correctly | `feat: support Kitty PNG previews` |
 | `banger` | Separate `ranger-blood` checkout, `app/tui/main.blood`, matching tests | Recognize `BITTY_GRAPHICS=1` outside tmux while preserving Kitty | `feat: recognize Bitty image support` |
+| `integration` | `app/session.blood`, `app/session_tests.blood` | Bitty exports `BITTY_GRAPHICS=1` to its shells outside tmux and never inside one; the Banger release build then advertises image support | `feat: advertise graphics capability to shells` |
 | `profiles` | `app/config.blood`, `scripts/build`, `scripts/check`, `.gitignore` | Minimal and daily builds exclude disabled optional dependencies | `build: add native compile-time profiles` |
 | `optimize` | Only files justified by each measured bottleneck | Complete performance loop below | `perf: <measured improvement>` |
 | `delivery` | `README.md`, `docs/smoke-tests.md`, `scripts/install`, `docs/performance.md` | Reproducible build, installation, benchmark and rollback | `docs: document Bitty setup and performance` |
@@ -230,6 +231,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] tmux (re-verified after the concurrency incident; see the re-verification note below)
 - [x] graphics
 - [ ] banger
+- [ ] integration
 - [ ] profiles
 - [ ] optimize
 - [ ] delivery
@@ -628,7 +630,17 @@ Accepted risks:
 
 ### Review notes
 
-Next, implement the `banger` card: recognize `BITTY_GRAPHICS=1` outside tmux while keeping Kitty, in the separate `ranger-blood` checkout, and preserve its commits and `scripts/bench`. Keep the Kitty PNG path, tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
+Next, implement the `integration` card: Bitty's session must export `BITTY_GRAPHICS=1` to the shells it spawns (never when `TMUX` is set), because the Banger card only recognizes the variable; without the export the recognition is dead code in real use. Then the `profiles` card. Keep the Kitty PNG path, tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
+
+### Banger card evidence (local only)
+
+Card `banger` landed in the separate checkout as local commits `ea1c797` (tracked plan, `plans/bitty-banger.md`) and `6d00349` (`feat: recognize Bitty image support`), 2 commits ahead of `origin/main` at `b55e9d3` and deliberately unpushed; `scripts/bench` is unchanged (no diff across those commits).
+
+- Change: `app_images_available` keeps the tmux refusal first, then `KITTY_WINDOW_ID`, then treats `BITTY_GRAPHICS=1` as image support. New `app/tui/main_tests.blood` pins five cases: Bitty alone, Kitty alone, tmux beating both, unset variables, and non-`1` values (`""`, `0`, `yes`).
+- RED then GREEN: the Bitty case failed against the old function and passes after the change; the function stayed a pure environment read.
+- Orchestrator reran: `env -u DISPLAY blood test app/tui/main_tests.blood` exit 0 (`picked=5 executed=5 passed=5 failed=0`), `blood check core app/tui app/gui` exit 0, `blood lint app/tui/main_tests.blood` exit 0 (0 findings), `blood build banger.main --release` exit 0, tree clean, `scripts/bench` untouched.
+- Pre-existing repo breakage, unrelated to this card: root `blood check` and root `blood lint` exit 1 (`ui.app.guide.main` ffi refusal and `lint[needless_clone]` advice on untouched lines of `app/tui/main.blood`), and `blood test banger` exits 2 for the same refused package with zero failures; the pre-card baseline showed the same 61 repository-wide failures and none in `app/tui`.
+- Gap this exposed, hence the new `integration` card: Bitty's session spawns shells with only a `BITTY_PANE` overlay and never exports `BITTY_GRAPHICS`, so the recognition above is only reachable with a directly set variable until that card lands.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 
