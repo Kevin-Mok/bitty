@@ -160,14 +160,30 @@ class Session:
         return out.stdout.strip()
 
     def wait_show(self, fmt, value, deadline_s=5.0):
-        got = wait_for(lambda: self.show(fmt), deadline_s)
-        if got != value:
-            raise CheckFailure(f"[{self.phase}] tmux {fmt} is {got!r}, want {value!r}")
+        seen = [None]
+
+        def matches():
+            seen[0] = self.show(fmt)
+            return seen[0] if seen[0] == value else None
+
+        got = wait_for(matches, deadline_s)
+        if got is None:
+            raise CheckFailure(
+                f"[{self.phase}] tmux {fmt} is {seen[0]!r}, want {value!r}")
         return got
 
     def wait_show_in(self, fmt, values, deadline_s=5.0):
-        return wait_for(lambda: self.show(fmt) if self.show(fmt) in values else None,
-                        deadline_s)
+        seen = [None]
+
+        def matches():
+            seen[0] = self.show(fmt)
+            return seen[0] if seen[0] in values else None
+
+        got = wait_for(matches, deadline_s)
+        if got is None:
+            raise CheckFailure(
+                f"[{self.phase}] tmux {fmt} is {seen[0]!r}, want one of {values!r}")
+        return got
 
     def windows(self):
         out = self.tmux("list-windows", "-F", "#{window_index}")
@@ -182,9 +198,17 @@ class Session:
         return [line for line in out.stdout.splitlines() if line]
 
     def wait_count(self, fn, count, deadline_s=5.0, label="items"):
-        got = wait_for(fn, deadline_s)
-        if got is None or len(got) != count:
-            raise CheckFailure(f"[{self.phase}] {label} count is {len(got) if got is not None else None}, want {count}")
+        seen = [None]
+
+        def matches():
+            seen[0] = fn()
+            return seen[0] if seen[0] is not None and len(seen[0]) == count else None
+
+        got = wait_for(matches, deadline_s)
+        if got is None:
+            observed = None if seen[0] is None else len(seen[0])
+            raise CheckFailure(
+                f"[{self.phase}] {label} count is {observed}, want {count}")
         return got
 
     def record(self, label, **values):

@@ -36,7 +36,7 @@ Both agents use `opendesign/deepseek-v4.1-flash-eco`, regardless of free-pool av
 - Reject unrelated changes, weakened tests and unsupported performance claims.
 - Retry a failed card once with concrete failure evidence. Stop after a second failure and report the blocker.
 - Include matching plan evidence in each implementation commit.
-- Publish Bitty to `Kevin-Mok/bitty` after privacy review. Verify remote state after each push.
+- Workers never push; the orchestrator publishes Bitty to `Kevin-Mok/bitty` only after privacy review. Verify remote state after each push.
 
 ## 2. Architecture and prior art
 
@@ -94,7 +94,7 @@ The `banger` card gets its own tracked plan in its owning repository. Preserve a
 
 Each worker receives one card with this instruction:
 
-> Read the tracked plan and complete only your assigned card. Inspect its dependencies first. Write the defining failing test, confirm the expected failure, implement the smallest passing change, then run regression checks. Preserve unrelated work. Update the card's plan evidence in the same scoped commit. Do not push or delegate. Return PASS or FAIL, changed files, commit SHA, exact commands with exit codes, measured results and remaining risks.
+> Read the tracked plan and complete only your assigned card. Inspect its dependencies first. Write the defining failing test, confirm the expected failure, implement the smallest passing change, then run regression checks. Preserve unrelated work. Update the card's plan evidence in the same scoped commit. Do not push or delegate; the orchestrator publishes after privacy review. Return PASS or FAIL, changed files, commit SHA, exact commands with exit codes, measured results and remaining risks.
 
 ## 4. Product acceptance
 
@@ -530,7 +530,7 @@ Accepted risks:
 
 ### Tmux card evidence
 
-Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19, tmux 3.4 and a private `xvfb-run -a` display. The owner's desktop was never targeted; every key, wheel and detach input was an `XSendEvent` to Bitty's own window, and the tmux client ran on a private `-L` socket with `TMUX`, `TMUX_PANE` and a private `HOME` (`~/.tmux/plugins/tpm/tpm` stubbed to `exit 0` so the owner config loads without third-party plugins). Bindings under test come from the owner's real `~/.tmux.conf`; only two test-side entries were rebound (`User0` to a proof file, prefix `z` to a proof file).
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19, tmux 3.4 and a private `xvfb-run -a` display. The owner's desktop was never targeted; every key, wheel and detach input was an `XSendEvent` to Bitty's own window, and the tmux client ran on a private `-L` socket with `TMUX`, `TMUX_PANE` and a private `HOME` (`~/.tmux/plugins/tpm/tpm` stubbed to `exit 0` so the owner config loads without third-party plugins). Bindings under test come from the owner's real `~/.tmux.conf`; only the four test-side keys `M-h`/`M-l`/`M-j`/`M-k` (`tests/tmux_check.py:311`) plus `User0` and the private prefix `z` were rebound to proof files.
 
 - RED (unit): `env -u DISPLAY blood test` exited 2 with `refused=1` and `unbound_name` for `command_is_tmux`, `host_action_tmux`, `tmux_alternative`, `copy_sequence` and `tpgid_from_stat` before `app/tmux.blood` existed.
 - RED (acceptance): `xvfb-run -a env BITTY_BENCH_PRIVATE_X=1 tests/tmux.sh --plain` exited 3 against the pre-card binary with `[fail] tmux windows after Alt+W count is 1, want 2`.
@@ -545,6 +545,9 @@ Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19, tmux 3.4 and 
   * Ctrl+Space then `d` detached; Bitty exited 0, the tmux client child was reaped, the window unmapped and the private server killed with no matching process left.
 - Non-vacuity: a scratch tree `/tmp/opencode/bitty-tmux-mut` with `foreground_is_tmux` forced to `false` built cleanly and failed the acceptance run with `[fail] [alt_w] tmux windows after Alt+W count is 1, want 2`, exit 3.
 - Regressions: `tests/window_check.py`, `tests/render_check.py`, `tests/session_check.py`, `tests/input_check.py`, `tests/history_check.py`, `tests/appearance_check.py` and `tests/fibonacci_check.py` each exited 0; `scripts/bench --xvfb --self-check` exited 0 with `13 passed`.
+- Harness fix: `tests/tmux_check.py` `wait_show` and `wait_count` previously compared the first non-None sample, so a post-key assertion could read stale tmux state and fail (`[fail] [alt_n] tmux #{window_index} is '0', want '1'`, exit 3). They now poll until the expected value or the 5 s deadline and report the last observed value on failure; assertions are unchanged.
+  * Synthetic stale-first-sample reproducer `/tmp/opencode/tmux_wait_race.py` exited 3 before the fix (`wait_show compared a stale first sample`, `wait_count compared a stale first sample`) and 0 after (`wait_show polled 2 samples`, `wait_count polled 2 samples`).
+  * Three consecutive `xvfb-run -a --server-args='-screen 0 1600x1000x24' env BITTY_BENCH_PRIVATE_X=1 tests/tmux.sh --plain` runs each exited 0 with `[ok] tmux bindings, custom copy, modified wheels and clean exit preserved` (logs `/tmp/opencode/tmux-run1-fixed.log`, `tmux-run2-fixed.log`, `tmux-run3-fixed.log`); no private `bitty-tmux-*` socket process remained and the owner's tmux sessions were untouched.
 
 Implementation notes and deviations:
 
