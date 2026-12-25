@@ -1,0 +1,394 @@
+/// Graphics card: turn the vendored VT's Kitty graphics store into real
+/// pixels. The emulator already parses APC commands, validates PNG headers,
+/// bounds chunked uploads and tracks placements; this file decodes PNG/raw
+/// payloads through a bounded libpng loader, maps placement anchors to window
+/// rectangles, and drops decoded memory as soon as the emulator frees an image.
+///
+/// Scope: `t=f`/`t=t` file transfers are loaded by `load_transfer` with a hard
+/// byte cap, direct `t=d` payloads come from the emulator, and only absolute
+/// placements are painted. Virtual Unicode placeholders, relative child
+/// placements, animation frames and z-index ordering below text are accepted
+/// risks for this card.
+namespace bitty
+
+pub const GRAPHICS_OK: u8 = 0u8
+pub const GRAPHICS_DECODE_FAILED: u8 = 1u8
+pub const GRAPHICS_TRANSFER_FAILED: u8 = 2u8
+pub const GRAPHICS_DRAW_FAILED: u8 = 3u8
+
+/// Mirror of the negative codes returned by `bitty_png_decode`.
+pub const PNG_ERR_INVALID: i64 = -1i64
+pub const PNG_ERR_FORMAT: i64 = -2i64
+pub const PNG_ERR_TOO_LARGE: i64 = -3i64
+pub const PNG_ERR_BUFFER: i64 = -4i64
+pub const PNG_ERR_NO_MEMORY: i64 = -5i64
+pub const PNG_ERR_DIMENSION: i64 = -6i64
+
+/// Hard cap for one external Kitty transfer, matching the emulator's 32 MiB
+/// chunk budget rather than its 64 MiB retained-image budget.
+pub const IMAGE_MAX_TRANSFER_BYTES: u64 = 33_554_432u64
+
+/// Largest side a placement may request; larger requests cannot fit a sane
+/// window and are clamped before pixel math can overflow.
+pub const IMAGE_MAX_DIM: u64 = 16_384u64
+
+/// One decoded image, stored as straight RGBA so the renderer premultiplies
+/// it exactly once per composite.
+pub struct CachedImage {
+    id: u32
+    width: u32
+    height: u32
+    rgba: std.bytes.Bytes
+}
+
+/// Decoded-image cache keyed by Kitty image id, plus the emulator revision it
+/// was reconciled against so unchanged pixels are never decoded twice.
+pub struct ImageCache {
+    entries: Vec<CachedImage>
+    rev: u64
+}
+
+pub fn ImageCache.new() -> ImageCache {
+    ImageCache {
+        entries: Vec.new<CachedImage>(),
+        rev: 0u64,
+    }
+}
+
+/// Number of decoded images that currently hold pixels.
+pub fn ImageCache.count(c: ImageCache) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].width > 0u32 {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Total decoded RGBA bytes retained; `draw` uses it as a cheap empty-cache
+/// guard and the acceptance harness uses it to prove a free.
+pub fn ImageCache.bytes(c: ImageCache) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        n += c.entries[i].rgba.len()
+        i += 1u64
+    }
+    n
+}
+
+priv fn cache_entry(c: ImageCache, id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].id == id && c.entries[i].width > 0u32 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn entry_slot(c: ImageCache, id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Store decoded pixels, reusing an evicted slot for the same image id so
+/// repeated transmit/free cycles cannot grow the entry list without bound.
+priv fn store_image(mut c: ImageCache, id: u32, width: u32, height: u32,
+        move rgba: std.bytes.Bytes) {
+    match entry_slot(c, id) {
+        .Some(i) => {
+            c.entries[i].width = width
+            c.entries[i].height = height
+            c.entries[i].rgba = move rgba
+        },
+        .None => c.entries.push(CachedImage { id, width, height, rgba: move rgba }),
+    }
+}
+
+priv fn ids_have(ids: std.Vec<u32>, id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Drop every decoded image whose id is not in `keep`, releasing its pixel
+/// buffer. Entries stay as empty slots so later re-transmissions decode again.
+pub fn retain_ids(mut c: ImageCache, keep: std.Vec<u32>) {
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        if !ids_have(keep, c.entries[i].id) {
+            c.entries[i].rgba = std.bytes.Bytes.new()
+            c.entries[i].width = 0u32
+            c.entries[i].height = 0u32
+        }
+        i += 1u64
+    }
+}
+
+/// Displayed size in pixels for one placement: `c=`/`r=` scale to cells,
+/// a single dimension preserves the source aspect ratio, and neither keeps
+/// the source pixels. `X=`/`Y=` reduce the requested rectangle.
+pub fn display_size(p: vt.KittyPlacement, tex_w: u32, tex_h: u32, cell_w: u32,
+        cell_h: u32) -> (u32, u32) {
+    let sw: u64 = if p.src_w > 0u32 { p.src_w.to_u64() } else { tex_w.to_u64() }
+    let sh: u64 = if p.src_h > 0u32 { p.src_h.to_u64() } else { tex_h.to_u64() }
+    if sw == 0u64 || sh == 0u64 {
+        return (0u32, 0u32)
+    }
+    let x_off: u64 = p.cell_x_off.to_u64()
+    let y_off: u64 = p.cell_y_off.to_u64()
+    let w: u64 = 0u64
+    let h: u64 = 0u64
+    if p.cols > 0u32 {
+        let cells: u64 = p.cols.to_u64() * cell_w.to_u64()
+        w = if cells > x_off { cells - x_off } else { 0u64 }
+    }
+    if p.rows > 0u32 {
+        let cells: u64 = p.rows.to_u64() * cell_h.to_u64()
+        h = if cells > y_off { cells - y_off } else { 0u64 }
+    }
+    if w == 0u64 && h == 0u64 {
+        w = sw
+        h = sh
+    } else if w == 0u64 {
+        w = h * sw / sh
+    } else if h == 0u64 {
+        h = w * sh / sw
+    }
+    if w > IMAGE_MAX_DIM { w = IMAGE_MAX_DIM }
+    if h > IMAGE_MAX_DIM { h = IMAGE_MAX_DIM }
+    (w.to_u32(), h.to_u32())
+}
+
+/// Map one absolute placement into window pixels, relative to the visible
+/// viewport. Placements above the viewport, below its bottom edge, or clipped
+/// horizontally are hidden (a documented limitation, not a silent crop).
+pub fn placement_rect(p: vt.KittyPlacement, tex_w: u32, tex_h: u32, top_abs: u64,
+        origin_x: u32, origin_y: u32, view_w: u32, view_h: u32, cell_w: u32,
+        cell_h: u32) -> Option<Rect> {
+    let (abs_row, col) = match p.anchor {
+        .Absolute { abs_row, col, .. } => (abs_row, col),
+        .Virtual => return .None,
+        .Relative { .. } => return .None,
+    }
+    let (w, h) = display_size(p, tex_w, tex_h, cell_w, cell_h)
+    if w == 0u32 || h == 0u32 || abs_row < top_abs {
+        return .None
+    }
+    let rel_row: u64 = abs_row - top_abs
+    let x: u64 = origin_x.to_u64() + col.to_u64() * cell_w.to_u64()
+        + p.cell_x_off.to_u64()
+    let y: u64 = origin_y.to_u64() + rel_row * cell_h.to_u64() + p.cell_y_off.to_u64()
+    let right: u64 = origin_x.to_u64() + view_w.to_u64()
+    let bottom: u64 = origin_y.to_u64() + view_h.to_u64()
+    if x + w.to_u64() > right || y + h.to_u64() > bottom {
+        return .None
+    }
+    .Some(Rect { x: x.to_u32(), y: y.to_u32(), w, h })
+}
+
+/// Decode one stored image into the cache. PNG payloads go through the bounded
+/// native loader; raw RGBA/RGB payloads are copied directly, with RGB widened
+/// to opaque RGBA.
+priv fn decode_image(mut c: ImageCache, term: vt.Terminal, id: u32) -> bool
+    needs { native.Png } {
+    let idx: u64 = match term.sink.kitty.get_image(id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let tex_w: u32 = term.sink.kitty.images[idx].width
+    let tex_h: u32 = term.sink.kitty.images[idx].height
+    let pixels: u64 = tex_w.to_u64() * tex_h.to_u64()
+    if tex_w == 0u32 || tex_h == 0u32 || pixels > vt.KITTY_MAX_PIXELS {
+        return false
+    }
+    let rgba: std.bytes.Bytes = std.bytes.Bytes.new()
+    match term.sink.kitty.images[idx].root {
+        .Png { width, height, bytes } => {
+            if width != tex_w || height != tex_h || pixels > std.u64.MAX / 4u64 {
+                        return false
+            }
+            let size: u64 = pixels * 4u64
+            let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(size)
+            let packed: i64 = native.Png.decode(bytes.view_of(), mut out.slice_mut(0u64, size))
+            if packed <= 0i64 {
+                        return false
+            }
+            let raw: u64 = packed.to_u64()
+            if (raw >> 32u64).to_u32() != tex_w || (raw & 0xFFFF_FFFFu64).to_u32() != tex_h {
+                        return false
+            }
+            store_image(mut c, id, tex_w, tex_h, move out)
+        },
+        .Rgba(bytes) => {
+            if bytes.len() != pixels * 4u64 {
+                        return false
+            }
+            rgba.push_bytes(bytes.view_of())
+            store_image(mut c, id, tex_w, tex_h, move rgba)
+        },
+        .Rgb(bytes) => {
+            if bytes.len() != pixels * 3u64 {
+                        return false
+            }
+            let i: u64 = 0u64
+            while i < pixels {
+                let at: u64 = i * 3u64
+                rgba.push_byte(bytes.byte(at))
+                rgba.push_byte(bytes.byte(at + 1u64))
+                rgba.push_byte(bytes.byte(at + 2u64))
+                rgba.push_byte(255u8)
+                i += 1u64
+            }
+            store_image(mut c, id, tex_w, tex_h, move rgba)
+        },
+    }
+    true
+}
+
+/// Collect every image id referenced by placements on both screens, so a
+/// screen switch does not decode the same image twice.
+priv fn referenced_ids(term: vt.Terminal) -> std.Vec<u32> {
+    let ids: std.Vec<u32> = std.Vec.new<u32>()
+    let placements: std.Vec<vt.KittyPlacement> = term.kitty_placements_sorted(false)
+    let i: u64 = 0u64
+    while i < placements.len() {
+        let id: u32 = placements[i].image_id
+        if id != 0u32 && !ids_have(ids, id) {
+            ids.push(id)
+        }
+        i += 1u64
+    }
+    let alt: std.Vec<vt.KittyPlacement> = term.kitty_placements_sorted(true)
+    let j: u64 = 0u64
+    while j < alt.len() {
+        let id: u32 = alt[j].image_id
+        if id != 0u32 && !ids_have(ids, id) {
+            ids.push(id)
+        }
+        j += 1u64
+    }
+    ids
+}
+
+/// Keep the decoded cache in step with the emulator: when its graphics
+/// revision changes, decode every referenced image that is missing and release
+/// every image the emulator has deleted or freed.
+pub fn ImageCache.reconcile(mut c: ImageCache, term: vt.Terminal) -> bool
+    needs { native.Png } {
+    let rev: u64 = term.kitty_revision()
+    if rev == c.rev {
+        return true
+    }
+    let ids: std.Vec<u32> = referenced_ids(term)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if cache_entry(c, ids[i]) is .None && !decode_image(mut c, term, ids[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    retain_ids(mut c, ids)
+    c.rev = rev
+    true
+}
+
+/// Paint every visible placement on the active screen in sorted order. The
+/// caller repaints rows first, so no stale image rectangle survives a move,
+/// hide, resize, scroll or free.
+pub fn ImageCache.draw(c: ImageCache, render: u64, term: vt.Terminal, surface: Surface,
+        origin_x: u32, origin_y: u32) -> bool needs { native.Renderer } {
+    if ImageCache.bytes(c) == 0u64 {
+        return true
+    }
+    let alt: bool = term.modes.screen is .Alternate
+    let placements: std.Vec<vt.KittyPlacement> = term.kitty_placements_sorted(alt)
+    let top: u64 = viewport_base(term.scrollback_len(), term.viewport_offset())
+    let ok: bool = true
+    let i: u64 = 0u64
+    while i < placements.len() {
+        let p: vt.KittyPlacement = placements[i]
+        let entry: Option<u64> = cache_entry(c, p.image_id)
+        match entry {
+            .Some(ei) => {
+                let tex_w: u32 = c.entries[ei].width
+                let tex_h: u32 = c.entries[ei].height
+                let src_x: u32 = if p.src_x < tex_w { p.src_x } else { 0u32 }
+                let src_y: u32 = if p.src_y < tex_h { p.src_y } else { 0u32 }
+                let src_w: u32 = if p.src_w > 0u32 && p.src_w <= tex_w - src_x {
+                    p.src_w
+                } else {
+                    tex_w - src_x
+                }
+                let src_h: u32 = if p.src_h > 0u32 && p.src_h <= tex_h - src_y {
+                    p.src_h
+                } else {
+                    tex_h - src_y
+                }
+                if src_w > 0u32 && src_h > 0u32 {
+                    match placement_rect(p, tex_w, tex_h, top, origin_x, origin_y,
+                            surface.width, surface.height, surface.cell_w, surface.cell_h) {
+                        .Some(r) => {
+                            if native.Renderer.image(render, r.x, r.y, r.w, r.h,
+                                    tex_w, tex_h, src_x, src_y, src_w, src_h,
+                                    c.entries[ei].rgba.view_of()) != 0i32 {
+                                ok = false
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    ok
+}
+
+/// Load one paused external Kitty transfer. File and temp-file media read the
+/// referenced path through the filesystem capability with a 32 MiB cap; shared
+/// memory and non-zero offsets are refused rather than guessed.
+pub fn load_transfer(req: vt.KittyTransferRequest) -> Result<Vec<u8>, vt.KittyTransferError>
+    needs { std.sys.Fs } {
+    match req.medium {
+        .File | .TempFile => {},
+        _ => return .Err(vt.KittyTransferError.Unsupported),
+    }
+    if req.offset != 0u64 {
+        return .Err(vt.KittyTransferError.InvalidOffset)
+    }
+    let cap: u64 = if req.max_bytes < IMAGE_MAX_TRANSFER_BYTES {
+        req.max_bytes
+    } else {
+        IMAGE_MAX_TRANSFER_BYTES
+    }
+    if cap == 0u64 || req.size > cap {
+        return .Err(vt.KittyTransferError.TooLarge)
+    }
+    try {
+        let bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(req.path, cap)?
+        if req.size > 0u64 && bytes.len() != req.size {
+            return .Err(vt.KittyTransferError.TooLarge)
+        }
+        .Ok(bytes.into_vec())
+    } catch {
+        std.sys.IoError { .. } => .Err(vt.KittyTransferError.IoFailed),
+    }
+}

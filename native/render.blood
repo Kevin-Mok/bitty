@@ -13,6 +13,9 @@ pub extern service Renderer {
     fn clear(render: u64, argb: u32) -> i32 = "bitty_render_clear"
     fn fill(render: u64, x: u32, y: u32, width: u32, height: u32, argb: u32) -> i32 = "bitty_render_fill"
     fn text(render: u64, x: u32, baseline: u32, argb: u32, utf8: [u8]) -> i32 = "bitty_render_text"
+    fn image(render: u64, x: u32, y: u32, width: u32, height: u32, tex_width: u32,
+        tex_height: u32, src_x: u32, src_y: u32, src_width: u32, src_height: u32,
+        rgba: [u8]) -> i32 = "bitty_render_image"
     fn flush(render: u64) -> i32 = "bitty_render_flush"
     fn close(render: u64) -> i32 = "bitty_render_close"
 }

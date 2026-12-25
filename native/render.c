@@ -338,6 +338,99 @@ int32_t bitty_render_text(uint64_t handle, uint32_t x, uint32_t baseline,
     return 0;
 }
 
+/* Scale and composite one straight-RGBA texture. The Kitty placement decides
+   the crop and target rectangle; this function only needs pixels. Nearest
+   sampling keeps scaled fixture pixels exact enough for acceptance, and
+   premultiplying here matches XRender's ARGB32 convention. */
+int32_t bitty_render_image(uint64_t handle, uint32_t x, uint32_t y, uint32_t w,
+                           uint32_t h, uint32_t tex_w, uint32_t tex_h, uint32_t src_x,
+                           uint32_t src_y, uint32_t src_w, uint32_t src_h,
+                           const uint8_t *rgba, uint64_t rgba_len) {
+    BittyRender *r = bitty_render_ctx(handle);
+    if (r == NULL || rgba == NULL || r->dest == None) {
+        return 1;
+    }
+    if (r->depth != 32 || w == 0u || h == 0u) {
+        return 2;
+    }
+    if (tex_w == 0u || tex_h == 0u || src_w == 0u || src_h == 0u
+        || src_x >= tex_w || src_y >= tex_h || src_w > tex_w - src_x
+        || src_h > tex_h - src_y || rgba_len < (uint64_t)tex_w * (uint64_t)tex_h * 4u) {
+        return 1;
+    }
+    if (x >= r->width || y >= r->height) {
+        return 0;
+    }
+    if (x + w > r->width) {
+        w = r->width - x;
+    }
+    if (y + h > r->height) {
+        h = r->height - y;
+    }
+
+    uint32_t *pixels = (uint32_t *)malloc((size_t)w * (size_t)h * sizeof(uint32_t));
+    if (pixels == NULL) {
+        return 3;
+    }
+    for (uint32_t dy = 0u; dy < h; dy++) {
+        uint32_t sy = src_y + (uint32_t)(((uint64_t)dy * (uint64_t)src_h) / (uint64_t)h);
+        if (sy >= tex_h) {
+            sy = tex_h - 1u;
+        }
+        for (uint32_t dx = 0u; dx < w; dx++) {
+            uint32_t sx = src_x + (uint32_t)(((uint64_t)dx * (uint64_t)src_w) / (uint64_t)w);
+            if (sx >= tex_w) {
+                sx = tex_w - 1u;
+            }
+            const uint8_t *p = rgba + ((size_t)sy * (size_t)tex_w + (size_t)sx) * 4u;
+            uint32_t a = p[3];
+            uint32_t pr = ((uint32_t)p[0] * a + 127u) / 255u;
+            uint32_t pg = ((uint32_t)p[1] * a + 127u) / 255u;
+            uint32_t pb = ((uint32_t)p[2] * a + 127u) / 255u;
+            pixels[(size_t)dy * (size_t)w + (size_t)dx] = (a << 24u) | (pr << 16u) | (pg << 8u) | pb;
+        }
+    }
+
+    XImage *image = XCreateImage(r->dpy, r->visual, 32u, ZPixmap, 0, (char *)pixels,
+                                 (unsigned int)w, (unsigned int)h, 32, 0);
+    if (image == NULL) {
+        free(pixels);
+        return 3;
+    }
+    Pixmap pixmap = XCreatePixmap(r->dpy, r->win, (unsigned int)w, (unsigned int)h, 32u);
+    if (pixmap == None) {
+        XDestroyImage(image);
+        return 3;
+    }
+    GC gc = XCreateGC(r->dpy, pixmap, 0u, NULL);
+    if (gc == NULL) {
+        XFreePixmap(r->dpy, pixmap);
+        XDestroyImage(image);
+        return 3;
+    }
+    XPutImage(r->dpy, pixmap, gc, image, 0, 0, 0, 0, (unsigned int)w, (unsigned int)h);
+    XFreeGC(r->dpy, gc);
+    image->data = NULL;
+    XDestroyImage(image);
+    free(pixels);
+
+    XRenderPictFormat *format = XRenderFindStandardFormat(r->dpy, PictStandardARGB32);
+    if (format == NULL) {
+        XFreePixmap(r->dpy, pixmap);
+        return 2;
+    }
+    Picture source = XRenderCreatePicture(r->dpy, pixmap, format, 0u, NULL);
+    if (source == None) {
+        XFreePixmap(r->dpy, pixmap);
+        return 3;
+    }
+    XRenderComposite(r->dpy, PictOpOver, source, None, r->dest, 0, 0, 0, 0,
+                     (int)x, (int)y, (unsigned int)w, (unsigned int)h);
+    XRenderFreePicture(r->dpy, source);
+    XFreePixmap(r->dpy, pixmap);
+    return 0;
+}
+
 int32_t bitty_render_flush(uint64_t handle) {
     BittyRender *r = bitty_render_ctx(handle);
     if (r == NULL) {

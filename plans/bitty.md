@@ -228,7 +228,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] history
 - [x] fibonacci
 - [x] tmux (re-verified after the concurrency incident; see the re-verification note below)
-- [ ] graphics
+- [x] graphics
 - [ ] banger
 - [ ] profiles
 - [ ] optimize
@@ -588,9 +588,47 @@ The rejection above is superseded, not deleted. Its failures coincided with conc
 - Harness hygiene confirmed: private `-L bitty-tmux-<hex>` socket with a private `TMUX_TMPDIR`, `TMUX`/`TMUX_PANE` unset, private `HOME`, private server killed plus a no-process check, and the owner's default tmux servers (`backup`, `misc`, `school-2`) were listed before and after and never touched.
 - Remaining caveat: acceptance is measured on an otherwise quiet checkout. The harness keeps polling with bounded deadlines, so a heavily loaded host can still time it out; treat repeated failures under known concurrent load as an environment signal before reopening the card.
 
+### Graphics card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19, libpng 1.6.43, the Banger MIT fixtures and a private `xvfb-run -a` display. The owner's desktop was never targeted; the deterministic shell drove the protocol through its own PTY, not through synthetic X11 input.
+
+- RED (unit): `env -u DISPLAY blood test` exited 2 with `refused=1` and `unbound_name` for `placement_rect`, `display_size`, `CachedImage`, `ImageCache`, `GRAPHICS_OK` and the PNG status codes before `app/images.blood` existed.
+- RED (acceptance): `xvfb-run -a ... python3 tests/graphics_check.py --plain` exited 3 against the tmux-card binary with `[fail] image 1 painted 0 fixture pixels, want >= 40000`.
+- Checks: `env -u DISPLAY blood test` exited 0 with `picked=84 passed=84 failed=0 refused=0` (9 new geometry/cache tests); `blood check` exited 0; `blood lint` exited 0 with `0 lint findings`; `scripts/vendor --check` exited 0 with the pinned pty/vt/ui.tokens digests.
+- Build and smoke: `env -u DISPLAY scripts/build --check --json` exited 0 with `"ok":true`, silent 0-byte stdout/stderr and exit 0 while linking libpng.
+- Acceptance: `xvfb-run -a --server-args="-screen 0 1280x800x24" env BITTY_BENCH_PRIVATE_X=1 python3 tests/graphics_check.py --plain --json` exited 0 with `"ok":true`. Observed pixels:
+  * display: image 1 (`code-preview.png`) painted 175,399 fixture-background pixels at the 30x12-cell placement; image 2 (`window-grid.png`) painted 25,902 fixture-background and 5,069 accent-blue pixels at its 20x8-cell placement.
+  * resize: a same-id `a=p` re-place shrank image 1 to 20x6 cells with 58,345 fixture pixels and 0 stale pixels right of or below the new rectangle; image 2 kept 5,069 accent pixels.
+  * hide: `a=d,d=i,i=1` left 0 image-1 pixels while image 2 still showed 5,069.
+  * free: `a=d,d=I,i=1` plus a following `a=p,i=1` produced the exact reply `\x1b_Gi=1,p=1;ENOENT:image not found\x1b\\`, proving the emulator freed image 1's data; image 1 stayed hidden and image 2 stayed visible.
+  * gone: hiding and freeing image 2 left 0 fixture-background and 0 accent pixels anywhere in the window.
+  * exit: `WM_DELETE` exited 0, the graphics shell child was reaped and no window remained.
+- Non-vacuity, scratch builds under `/tmp/opencode` rebuilt from the final tree:
+  * removing the `ImageCache.draw` call failed with `[fail] image 1 painted 0 fixture pixels, want >= 40000`, exit 3.
+  * `IMAGE_MAX_TRANSFER_BYTES = 0` (external file transfer refused) failed with the same 0-pixel result, exit 3; the direct image-2 payload alone cannot satisfy the image-1 check, so the `t=f` loader is what painted image 1.
+- Guards: `DISPLAY=:1 python3 tests/graphics_check.py`, bare `xvfb-run -a` without `BITTY_BENCH_PRIVATE_X=1`, and a missing binary exited 4, 4 and 2.
+- Regressions: `tests/window_check.py`, `tests/render_check.py`, `tests/session_check.py`, `tests/input_check.py`, `tests/history_check.py`, `tests/appearance_check.py`, `tests/fibonacci_check.py` and `tests/tmux.sh` each exited 0; `scripts/bench --xvfb --self-check` exited 0 with `13 passed`.
+
+Implementation notes and deviations:
+
+- `app/images.blood` owns the bridge: it reads the public `vt.KittyGraphicsStore` images the vendored emulator already parses, decodes PNG through `native/png.c` or copies raw RGBA/RGB payloads, maps absolute placements to window rectangles, and drops every decoded buffer whose image id is no longer placed on either screen. `IMAGE_MAX_TRANSFER_BYTES` caps file transfers at 32 MiB.
+- `native/png.c` is a stateless libpng loader with a 64M-pixel, 16384-per-axis bound, 16-bit/palette/gray/tRNS normalisation to 8-bit RGBA, and a checked output buffer. `native/render.c` gained `bitty_render_image`, which premultiplies straight RGBA, nearest-neighbour scales the crop into the destination rectangle and composites with `PictOpOver`.
+- `app/render.blood` stores the `ImageCache` in `View`, reconciles it against `Terminal.kitty_revision`, forces a full row repaint while any graphic is retained (so moved, hidden, resized, scrolled or freed images cannot leave stale pixels or accumulate translucent composites), and paints images after rows, before the scrollbar and focus frame.
+- `app/session.blood` feeds each PTY chunk through `Terminal.feed_until_kitty_transfer`, resolves paused `t=f`/`t=t` requests with the bounded `std.sys.Fs` reader and completes them before resuming, so Banger's path-based transfer works as well as direct base64.
+- Declared additions beyond the card's four owned paths: `native/png.blood`, `native/package.blood` (png source, `png16`/`z` links, `bitty_png_*` symbols), `native/render.c`, `native/render.h`, `native/render.blood`, `app/main.blood` (Png provide layer), `app/render.blood` and `app/session.blood` (the card's integration), plus `tests/graphics_check.py` and `tests/graphics_shell.py`. `tests/fixtures/banger-code-preview.png` and `tests/fixtures/banger-window-grid.png` are byte copies of Banger's MIT `assets/` screenshots.
+
+Accepted risks:
+
+- Only absolute placements are painted; Unicode placeholder (`U+10EEEE`) virtual runs, relative child placements, animation frames and z-index ordering below text are not rendered.
+- Images are drawn after text, so an image over a cursor or glyph hides it. Banger previews use empty preview rectangles; Kitty's exact text/image stacking is not reproduced.
+- A retained image forces a full row repaint every frame, and `bitty_render_image` rescales the crop on every composite. This is correct but wasteful; batching, decoded-pixmap caching and change-driven repaint belong to the `optimize` card.
+- Placements that start above the viewport or extend past its right/bottom edge are hidden rather than cropped, and scrolling moves only absolute placements that still fit.
+- External file transfers accept any readable regular file path the application asks for, capped at 32 MiB; shared-memory and non-zero-offset transfers are refused. Symbolic links are followed (the loader is `read_regular_bounded`, not the nofollow variant).
+- Automated checks read Xvfb pre-composite pixels and the two MIT fixture screenshots only; real-desktop transparency, animated Kitty images and non-PNG formats remain untested.
+
 ### Review notes
 
-Next, implement the `graphics` card: transmit and display the Banger PNG fixtures through the Kitty graphics protocol, keep the bounded decoder, then hand the `BITTY_GRAPHICS=1` recognition to the separate `ranger-blood` checkout. Keep the tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
+Next, implement the `banger` card: recognize `BITTY_GRAPHICS=1` outside tmux while keeping Kitty, in the separate `ranger-blood` checkout, and preserve its commits and `scripts/bench`. Keep the Kitty PNG path, tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 

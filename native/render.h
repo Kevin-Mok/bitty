@@ -29,6 +29,13 @@ int32_t bitty_render_fill(uint64_t render, uint32_t x, uint32_t y, uint32_t w,
 /* Draw one UTF-8 run with the cell font, composited over the surface. */
 int32_t bitty_render_text(uint64_t render, uint32_t x, uint32_t baseline,
                           uint32_t argb, const uint8_t *bytes, uint64_t len);
+/* Draw one straight-RGBA image (from native/png.c) cropped to
+   (src_x,src_y,src_w,src_h) and scaled into the destination rectangle,
+   composited over the surface with PictOpOver. */
+int32_t bitty_render_image(uint64_t render, uint32_t x, uint32_t y, uint32_t w,
+                           uint32_t h, uint32_t tex_w, uint32_t tex_h, uint32_t src_x,
+                           uint32_t src_y, uint32_t src_w, uint32_t src_h,
+                           const uint8_t *rgba, uint64_t rgba_len);
 int32_t bitty_render_flush(uint64_t render);
 int32_t bitty_render_close(uint64_t render);
 

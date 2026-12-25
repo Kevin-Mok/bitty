@@ -151,6 +151,33 @@ priv fn route_replies(mut p: pty.Pty, mut view: View) -> bool
     true
 }
 
+/// Feed one PTY chunk through the VT while servicing Banger-style Kitty file
+/// transfers. A paused `t=f`/`t=t` request is loaded with the bounded filesystem
+/// reader and completed before the remaining bytes resume, so an application
+/// that sends a path (as Banger does) gets the same pixels as a direct payload.
+priv fn feed_pane(mut view: View, rx: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let data: [u8] = rx.view_of()
+    let off: u64 = 0u64
+    let more: bool = true
+    while off < data.len() && more {
+        let step: vt.KittyFeedStep = view.term.feed_until_kitty_transfer(data[off..])
+        off += step.consumed
+        match step.request {
+            .Some(req) => {
+                let payload: Result<Vec<u8>, vt.KittyTransferError> = load_transfer(req)
+                view.term.complete_kitty_transfer(payload)
+                if step.consumed == 0u64 {
+                    more = false
+                }
+            },
+            .None => if step.consumed == 0u64 {
+                more = false
+            },
+        }
+    }
+    true
+}
+
 /// Index into `panes` for tab slot `tab_index`, matched by stable id.
 priv fn pane_for(ws: Workspace, tab_index: u64) -> Option<u64> {
     let id: u64 = match Tabs.id_at(ws.tabs, tab_index) {
@@ -522,7 +549,7 @@ priv fn apply_focused(mut ws: Workspace, ev: InputEvent, action: HostAction,
 /// inside another tile focus it first. When the focused PTY's foreground is
 /// tmux, its bindings win and Bitty's alternatives are translated first.
 priv fn apply_event(mut ws: Workspace, ev: InputEvent) -> i32
-    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs } {
+    needs { native.X11, native.Renderer, native.Png, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs } {
     if ws.renaming {
         if ev.kind != INPUT_KEY {
             return 0i32
@@ -643,7 +670,8 @@ priv fn apply_event(mut ws: Workspace, ev: InputEvent) -> i32
 }
 
 /// Paint every visible tile: all tiled panes plus the focused stacked pane.
-priv fn render_all(mut ws: Workspace, force: bool) -> bool needs { native.Renderer } {
+priv fn render_all(mut ws: Workspace, force: bool) -> bool
+    needs { native.Renderer, native.Png } {
     let ok: bool = true
     let t: u64 = 0u64
     while t < ws.tabs.count() {
@@ -704,7 +732,7 @@ priv fn draw_rename(mut ws: Workspace) needs { native.Renderer } {
 /// Runs the tiled shells until the hold expires, the window is closed, or the
 /// last shell exits. Always closes every PTY and reaps every child.
 priv fn run_workspace(move ws: Workspace, hold_ms: u64, paste_text: str, paste_ms: u64) -> u8
-    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs } {
+    needs { native.X11, native.Renderer, native.Png, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs } {
     let handle: u64 = ws.window
     let _ = native.X11.set_autopaint(handle, 0i32)
     let _ = reflow(mut ws)
@@ -803,7 +831,10 @@ priv fn run_workspace(move ws: Workspace, hold_ms: u64, paste_text: str, paste_m
                 rx.clear()
                 match read_session(mut ws.panes[p].pty, mut rx) {
                     .Bytes(_) => {
-                        ws.panes[p].view.feed(rx)
+                        if !feed_pane(mut ws.panes[p].view, rx) {
+                            failed = true
+                            break
+                        }
                         if !route_replies(mut ws.panes[p].pty, mut ws.panes[p].view) {
                             failed = true
                             break
@@ -903,7 +934,7 @@ priv fn destroy(move ws: Workspace) -> bool
 /// PTYs sized to their Fibonacci rectangles, and run until `hold_ms` expires
 /// or the last shell exits.
 pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
-    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs } {
+    needs { native.X11, native.Renderer, native.Png, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs } {
     let spec = default_spec()
     let width: u32 = if options.width == 0u32 { spec.width } else { options.width }
     let height: u32 = if options.height == 0u32 { spec.height } else { options.height }

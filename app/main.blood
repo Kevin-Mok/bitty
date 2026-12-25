@@ -22,7 +22,7 @@ priv fn demo_ms(name: str) -> u64 needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    provide { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.SystemFs } {
+    provide { native.X11, native.Renderer, native.Png, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.SystemFs } {
         let window_demo_ms: u64 = demo_ms("BITTY_WINDOW_DEMO_MS")
         if window_demo_ms != 0u64 {
             return window_demo(window_demo_ms)

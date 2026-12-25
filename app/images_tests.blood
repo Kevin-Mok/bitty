@@ -1,0 +1,137 @@
+/// Graphics card regression: placement geometry and cache eviction stay
+/// deterministic without X11, libpng or a Kitty-capable application.
+namespace bitty
+
+priv fn test_placement(col: u32, abs_row: u64, cols: u32, rows: u32,
+        src_w: u32, src_h: u32, x_off: u32, y_off: u32) -> vt.KittyPlacement {
+    vt.KittyPlacement {
+        image_id: 1u32,
+        placement_id: 1u32,
+        alt_screen: false,
+        anchor: .Absolute { row_id: vt.RowId.new(abs_row), abs_row, col },
+        src_x: 0u32,
+        src_y: 0u32,
+        src_w,
+        src_h,
+        cell_x_off: x_off,
+        cell_y_off: y_off,
+        cols,
+        rows,
+        req_cols: cols,
+        req_rows: rows,
+        z_index: 0i32,
+    }
+}
+
+test "placement geometry scales to the requested cell rectangle" {
+    let p = test_placement(3u32, 2u64, 4u32, 2u32, 10u32, 5u32, 0u32, 0u32)
+    let rect = placement_rect(p, 10u32, 5u32, 0u64, 0u32, 0u32, 960u32, 600u32, 16u32, 32u32)
+    match rect {
+        .Some(r) => {
+            assert r.x == 48u32
+            assert r.y == 64u32
+            assert r.w == 64u32
+            assert r.h == 64u32
+        },
+        .None => assert false,
+    }
+}
+
+test "columns-only placement preserves the source aspect ratio" {
+    let p = test_placement(0u32, 0u64, 10u32, 0u32, 10u32, 5u32, 0u32, 0u32)
+    let (w, h) = display_size(p, 10u32, 5u32, 16u32, 32u32)
+    assert w == 160u32
+    assert h == 80u32
+}
+
+test "rows-only placement preserves the source aspect ratio" {
+    let p = test_placement(0u32, 0u64, 0u32, 4u32, 10u32, 5u32, 0u32, 0u32)
+    let (w, h) = display_size(p, 10u32, 5u32, 16u32, 32u32)
+    assert h == 128u32
+    assert w == 256u32
+}
+
+test "natural placement uses source pixels and honours offsets" {
+    let p = test_placement(1u32, 1u64, 0u32, 0u32, 20u32, 10u32, 3u32, 5u32)
+    let rect = placement_rect(p, 20u32, 10u32, 1u64, 0u32, 0u32, 960u32, 600u32, 16u32, 32u32)
+    match rect {
+        .Some(r) => {
+            assert r.x == 19u32
+            assert r.y == 5u32
+            assert r.w == 20u32
+            assert r.h == 10u32
+        },
+        .None => assert false,
+    }
+}
+
+test "placements anchored outside the viewport or clipped are hidden" {
+    let above = test_placement(0u32, 2u64, 2u32, 2u32, 10u32, 5u32, 0u32, 0u32)
+    assert placement_rect(above, 10u32, 5u32, 5u64, 0u32, 0u32, 960u32, 600u32,
+        16u32, 32u32) is .None
+    let below = test_placement(0u32, 1u64, 2u32, 2u32, 10u32, 5u32, 0u32, 0u32)
+    assert placement_rect(below, 10u32, 5u32, 0u64, 0u32, 0u32, 31u32, 600u32,
+        16u32, 32u32) is .None
+}
+
+test "virtual and relative placements are not painted by this card" {
+    let p = test_placement(0u32, 0u64, 1u32, 1u32, 10u32, 5u32, 0u32, 0u32)
+    p.anchor = .Virtual
+    assert placement_rect(p, 10u32, 5u32, 0u64, 0u32, 0u32, 960u32, 600u32,
+        16u32, 32u32) is .None
+    p.anchor = .Relative {
+        parent_image_id: 2u32,
+        parent_placement_id: 0u32,
+        offset_col: 1i32,
+        offset_row: 1i32,
+    }
+    assert placement_rect(p, 10u32, 5u32, 0u64, 0u32, 0u32, 960u32, 600u32,
+        16u32, 32u32) is .None
+}
+
+priv fn cached(id: u32, bytes: u64) -> CachedImage {
+    let rgba: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes)
+    let i: u64 = 0u64
+    while i < bytes {
+        rgba.push_byte(1u8)
+        i += 1u64
+    }
+    CachedImage { id, width: 1u32, height: 1u32, rgba }
+}
+
+test "retaining referenced ids drops freed image memory" {
+    let cache: ImageCache = ImageCache.new()
+    cache.entries.push(cached(1u32, 4u64))
+    cache.entries.push(cached(2u32, 8u64))
+    let keep: std.Vec<u32> = std.Vec.new<u32>()
+    keep.push(1u32)
+    retain_ids(mut cache, keep)
+    assert cache.count() == 1u64
+    assert ImageCache.bytes(cache) == 4u64
+}
+
+test "storing a freed id reuses its slot instead of growing the cache" {
+    let cache: ImageCache = ImageCache.new()
+    let first: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    first.push_bytes([1u8, 2u8, 3u8, 4u8])
+    store_image(mut cache, 7u32, 1u32, 1u32, move first)
+    let keep: std.Vec<u32> = std.Vec.new<u32>()
+    retain_ids(mut cache, keep)
+    assert cache.count() == 0u64
+    let second: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    second.push_bytes([5u8, 6u8, 7u8, 8u8])
+    store_image(mut cache, 7u32, 1u32, 1u32, move second)
+    assert cache.entries.len() == 1u64
+    assert cache.count() == 1u64
+    assert ImageCache.bytes(cache) == 4u64
+}
+
+test "graphics status codes name every failure stage" {
+    assert GRAPHICS_OK == 0u8
+    assert GRAPHICS_DECODE_FAILED == 1u8
+    assert GRAPHICS_TRANSFER_FAILED == 2u8
+    assert GRAPHICS_DRAW_FAILED == 3u8
+    assert PNG_ERR_INVALID == -1i64
+    assert PNG_ERR_TOO_LARGE == -3i64
+    assert PNG_ERR_BUFFER == -4i64
+}

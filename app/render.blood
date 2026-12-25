@@ -93,6 +93,7 @@ pub struct View {
     bar_y: u32,
     bar_w: u32,
     bar_h: u32,
+    images: ImageCache,
 }
 
 pub fn View.create(surface: Surface) -> View {
@@ -120,6 +121,7 @@ pub fn View.create(surface: Surface) -> View {
         bar_y: 0u32,
         bar_w: 0u32,
         bar_h: 0u32,
+        images: ImageCache.new(),
     }
 }
 
@@ -428,11 +430,18 @@ priv fn repair_scrollbar(v: View) -> bool needs { native.Renderer } {
 
 /// Repaint dirty rows (or every row when `force`) plus cursor movement rows.
 /// Returns the rows actually drawn so the demo can report them.
-pub fn View.render(mut v: View, force: bool) -> (std.Vec<u64>, bool) needs { native.Renderer } {
+pub fn View.render(mut v: View, force: bool) -> (std.Vec<u64>, bool)
+    needs { native.Renderer, native.Png } {
+    // Any live graphic forces a full row repaint, so a moved, hidden, resized,
+    // scrolled or freed image can never leave a stale rectangle behind.
+    let graphics: bool = v.term.kitty_placement_count() > 0u64 || v.images.count() > 0u64
+    if graphics {
+        let _ = v.images.reconcile(v.term)
+    }
     let rows: std.Vec<u64> = std.Vec.new<u64>()
     let row: u64 = 0u64
     while row < v.surface.rows {
-        if force || v.term.is_dirty(row) {
+        if force || graphics || v.term.is_dirty(row) {
             rows.push(row)
         }
         row += 1u64
@@ -459,6 +468,11 @@ pub fn View.render(mut v: View, force: bool) -> (std.Vec<u64>, bool) needs { nat
         }
     }
     v.term.clear_dirty()
+    if graphics {
+        if !v.images.draw(v.surface.render, v.term, v.surface, v.origin_x, v.origin_y) {
+            ok = false
+        }
+    }
     let bar: Option<Scrollbar> = scrollbar_for(
         v.term.scrollback_len(),
         v.term.viewport_offset(),
@@ -676,7 +690,7 @@ priv fn trace_frame(frame: u64, rows: std.Vec<u64>, cursor: vt.Cursor) -> str {
 /// initial frame and one dirty-row update after `step_ms`. Reports metrics and
 /// the exact rows each frame painted on stdout.
 pub fn render_demo(hold_ms: u64, step_ms: u64) -> u8
-    needs { native.X11, native.Renderer, std.sys.Stdio } {
+    needs { native.X11, native.Renderer, native.Png, std.sys.Stdio } {
     let spec = default_spec()
     let window: u64 = native.X11.create(
         spec.width,
@@ -782,7 +796,7 @@ pub fn render_demo(hold_ms: u64, step_ms: u64) -> u8
 /// and repaint. Reports the zoomed metrics so the acceptance harness can check
 /// font reload, cell re-measure and grid reflow in one run.
 pub fn appearance_demo(hold_ms: u64, step_ms: u64) -> u8
-    needs { native.X11, native.Renderer, std.sys.Stdio } {
+    needs { native.X11, native.Renderer, native.Png, std.sys.Stdio } {
     let spec = default_spec()
     let theme: Theme = desktop_theme()
     let window: u64 = native.X11.create(

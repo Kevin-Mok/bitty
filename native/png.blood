@@ -1,0 +1,6 @@
+namespace native
+
+/// Blood bindings for Bitty's bounded PNG loader (`native/png.c`).
+pub extern service Png {
+    fn decode(png: [u8], mut out: [u8]) -> i64 = "bitty_png_decode"
+}
