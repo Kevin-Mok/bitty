@@ -1,0 +1,29 @@
+/// Window card regression: pure window policy stays deterministic without X11.
+namespace bitty
+
+test "default window spec is 960x600 at 70 percent opacity" {
+    let spec = default_spec()
+    assert spec.width == 960u32
+    assert spec.height == 600u32
+    assert spec.alpha_percent == 70u8
+    assert spec.title == "Bitty"
+}
+
+test "alpha percent maps to an 8-bit ARGB alpha" {
+    assert alpha_byte(0u8) == 0u8
+    assert alpha_byte(50u8) == 128u8
+    assert alpha_byte(70u8) == 179u8
+    assert alpha_byte(100u8) == 255u8
+}
+
+test "alpha percent clamps above 100" {
+    assert alpha_byte(200u8) == 255u8
+}
+
+test "window status codes name every failure stage" {
+    assert WINDOW_OK == 0u8
+    assert WINDOW_OPEN_FAILED == 1u8
+    assert WINDOW_MAP_FAILED == 2u8
+    assert WINDOW_RESIZE_FAILED == 3u8
+    assert WINDOW_CLOSE_FAILED == 4u8
+}

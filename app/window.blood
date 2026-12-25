@@ -1,0 +1,54 @@
+/// Window card: open a transparent ARGB X11 window, resize it and close it
+/// without orphaning the display connection. Pure spec policy lives here so
+/// tests run without X11; `demo` is the throwaway verification mode wired from
+/// `main` through `BITTY_WINDOW_DEMO_MS`.
+namespace bitty
+
+pub const WINDOW_OK: u8 = 0u8
+pub const WINDOW_OPEN_FAILED: u8 = 1u8
+pub const WINDOW_MAP_FAILED: u8 = 2u8
+pub const WINDOW_RESIZE_FAILED: u8 = 3u8
+pub const WINDOW_CLOSE_FAILED: u8 = 4u8
+
+/// A deterministic window request. `alpha_percent` is clamped by `alpha_byte`.
+pub struct Spec {
+    width: u32 = 960u32,
+    height: u32 = 600u32,
+    alpha_percent: u8 = 70u8,
+    title: str = "Bitty",
+}
+
+pub fn default_spec() -> Spec {
+    Spec {}
+}
+
+/// Clamp 0-100 percent to an 8-bit ARGB alpha, rounding to nearest.
+pub fn alpha_byte(percent: u8) -> u8 {
+    let p: u32 = if percent > 100u8 { 100u32 } else { percent.to_u32() }
+    ((p * 255u32 + 50u32) / 100u32).to_u8()
+}
+
+/// Open, resize and close one window. `hold_ms` is split across the two holds
+/// so an external observer sees both geometries. Returns one of WINDOW_*.
+pub fn window_demo(hold_ms: u64) -> u8 needs { native.X11 } {
+    let spec = default_spec()
+    let handle = native.X11.create(spec.width, spec.height, alpha_byte(spec.alpha_percent))
+    if handle == 0u64 {
+        return WINDOW_OPEN_FAILED
+    }
+    if native.X11.wait_mapped(handle, 2000u32) != 0i32 {
+        let _ = native.X11.close(handle)
+        return WINDOW_MAP_FAILED
+    }
+    let before = (hold_ms * 2u64) / 5u64
+    let _ = native.X11.hold(handle, before.to_u32())
+    if native.X11.resize(handle, spec.width + 160u32, spec.height + 100u32) != 0i32 {
+        let _ = native.X11.close(handle)
+        return WINDOW_RESIZE_FAILED
+    }
+    let _ = native.X11.hold(handle, (hold_ms - before).to_u32())
+    if native.X11.close(handle) != 0i32 {
+        return WINDOW_CLOSE_FAILED
+    }
+    WINDOW_OK
+}

@@ -1,10 +1,19 @@
-/// Bitty's entry point. The bootstrap card builds the smallest release executable that
-/// starts and exits cleanly with status 0.
+/// Bitty's entry point. The bootstrap default stays a silent, immediate exit 0;
+/// `BITTY_WINDOW_DEMO_MS=<ms>` runs the card's window verification mode instead.
 namespace bitty
 
 /// Release version: the one place the number lives.
 pub const VERSION: str = "0.1.0"
 
-pub fn main() -> u8 {
-    0
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { native.X11 } {
+        let demo_ms: u64 = match std.sys.Env.var("BITTY_WINDOW_DEMO_MS") {
+            .Some(text) => std.num.parse_u64(text) ?? 0u64,
+            .None => 0u64,
+        }
+        if demo_ms == 0u64 {
+            return 0u8
+        }
+        window_demo(demo_ms)
+    }
 }

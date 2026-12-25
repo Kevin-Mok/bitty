@@ -4,4 +4,11 @@ Package {
     name: "bitty"
     src: "."
     entry: "bitty.main"
+    deps: [
+        Dep { name: "native", allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "bitty", include: ["app/*.blood"], exclude: ["app/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["app/*_tests.blood"] }
+    ]
 }

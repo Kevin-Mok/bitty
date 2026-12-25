@@ -1,6 +1,6 @@
-/// Bitty's workspace: the terminal application lives in `app/`.
-/// Pinned to the Blood 0.0.22 toolchain the plan targets.
+/// Bitty's workspace: the terminal application lives in `app/`, the hand-written
+/// C surfaces in `native/`. Pinned to the Blood 0.0.22 toolchain the plan targets.
 Workspace {
-    members: ["app"]
+    members: ["app", "native"]
     toolchain: "0.0.22"
 }

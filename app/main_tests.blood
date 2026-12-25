@@ -2,5 +2,7 @@
 namespace bitty
 
 test "main exits with status 0" {
-    assert main() == 0
+    provide { std.sys.Env.Test } {
+        assert main() == 0
+    }
 }

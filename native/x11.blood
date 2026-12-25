@@ -1,0 +1,18 @@
+/// Blood bindings for Bitty's X11 window. The C implementation and link flags
+/// live in `native/package.blood` and `native/x11.c`.
+namespace native
+
+/// Opaque window handle: 0 means no live window.
+pub extern service X11 {
+    fn create(width: u32, height: u32, alpha: u8) -> u64 = "bitty_x11_create"
+    fn wait_mapped(handle: u64, timeout_ms: u32) -> i32 = "bitty_x11_wait_mapped"
+    fn resize(handle: u64, width: u32, height: u32) -> i32 = "bitty_x11_resize"
+    fn hold(handle: u64, hold_ms: u32) -> i32 = "bitty_x11_hold"
+    fn close(handle: u64) -> i32 = "bitty_x11_close"
+    fn depth(handle: u64) -> u32 = "bitty_x11_depth"
+    fn alpha(handle: u64) -> u32 = "bitty_x11_alpha"
+    fn geometry(handle: u64) -> u64 = "bitty_x11_geometry"
+    fn window(handle: u64) -> u64 = "bitty_x11_window"
+    fn mapped(handle: u64) -> i32 = "bitty_x11_mapped"
+    fn set_alpha(handle: u64, alpha: u8) -> i32 = "bitty_x11_set_alpha"
+}

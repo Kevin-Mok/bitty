@@ -220,7 +220,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 
 - [x] bootstrap
 - [x] benchmark
-- [ ] window
+- [x] window
 - [ ] shell
 - [ ] renderer
 - [ ] input
@@ -285,9 +285,32 @@ Accepted risks:
 - The probe depends on Linux `/proc` and `/tmp/.X11-unix`, and on terminals exposing `_NET_WM_PID`.
 - Fish prompt/title functions are overridden for the private test HOME; real Fish configuration latency is not measured yet.
 
+### Window card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22` and Clang 19. Every X11 run used a private `xvfb-run -a` display; `DISPLAY` was unset for all non-window checks. The owner's live desktop was never targeted.
+
+- RED: `env -u DISPLAY blood test` before `app/window.blood` existed exited 1 with `refused=1` and `unbound_name: default_spec`, `unbound_name: alpha_byte`.
+- Build and smoke: `env -u DISPLAY scripts/build --check` exited 0 (release build, silent exit 0 within the 10 s smoke timeout).
+- Tests: `env -u DISPLAY blood test` exited 0, `picked=5 executed=5 passed=5 failed=0`; `blood check` exited 0; `blood lint` exited 0 with 0 findings.
+- Window acceptance: `xvfb-run -a env BITTY_BENCH_PRIVATE_X=1 python3 tests/window_check.py --plain` exited 0 with `[ok] transparent ARGB window opened, resized and closed`. It observed a mapped 32-bit window at 960x600, a premultiplied ARGB pixel `(21,21,21,179)` before and after resize, a 1120x700 resize, exit status 0 and no mapped window afterwards, with picom running and a red wallpaper window behind.
+- Non-vacuity: the same check with `--binary /bin/true` exited 3 (`Bitty exited before opening a window (0)`); a scratch build with alpha forced to 255 exited 3 (`window pixel is not premultiplied ARGB at alpha 179`). Scratch tree `/tmp/opencode/bitty-mut`.
+- Benchmark regression: `scripts/bench --xvfb --self-check` exited 0, `13 passed`.
+
+Implementation notes and deviations:
+
+- Blood confines `c_sources` and `include_dirs` to the package's own directory, so `native/` is its own workspace member (`native/package.blood`, `native/x11.blood`) and `app` depends on it with `allow_ffi: true`. The planned `native/x11.c` and `native/x11.h` paths are unchanged.
+- `app/main.blood` received the minimal entry wiring for `BITTY_WINDOW_DEMO_MS`; with the variable unset it still returns 0 silently. The bootstrap `app/main_tests.blood` now provides `std.sys.Env.Test`, which is required by the new `needs`.
+- `tests/window_check.py` is the card's acceptance harness and refuses any display not served by a local Xvfb.
+
+Accepted risks:
+
+- Xvfb returns pre-composite pixels to `import`, `xwd`, ffmpeg and the Composite overlay window, so picom's final blended screen is not observable by the automated check. The check proves the compositable 32-bit ARGB pixels (alpha 179, premultiplied RGB 21,21,21, expected about 97,21,21 over red wallpaper) plus a running compositor; real-desktop wallpaper-through-transparency remains a manual owner check.
+- The window has no window-manager hints, focus handling or keyboard routing yet; those belong to `input` and `appearance`.
+- `bitty_x11_hold` uses a blocking `select` event pump; no timer or PTY integration exists until `shell`.
+
 ### Review notes
 
-Next, implement the `window` card: open, resize and close an ARGB window with visible wallpaper. Keep automated checks in a private Xvfb; real-desktop transparency verification stays manual until the owner approves it.
+Next, implement the `shell` card: an interactive Fish PTY session that starts, accepts input and exits without orphan processes. Reuse the `window` card's handle and event pump; keep all automated checks on a private Xvfb.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 

@@ -1,0 +1,17 @@
+/// Bitty native C surfaces. Owns the X11 link inputs; Blood bindings live in
+/// `x11.blood` so `app` only needs the `native` dependency.
+Package {
+    name: "native"
+    src: "."
+    ffi: Ffi {
+        symbols: ["bitty_x11_*"]
+        linux: Link {
+            c_sources: ["x11.c"]
+            include_dirs: ["."]
+            libs: ["X11"]
+        }
+    }
+    batches: [
+        Batch { name: "native", include: ["native/*.blood"] }
+    ]
+}
