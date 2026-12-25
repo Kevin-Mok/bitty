@@ -227,7 +227,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] appearance
 - [x] history
 - [x] fibonacci
-- [x] tmux
+- [ ] tmux (implementation committed; acceptance rejected as non-deterministic, see orchestration note below)
 - [ ] graphics
 - [ ] banger
 - [ ] profiles
@@ -566,9 +566,20 @@ Accepted risks:
 - tmux 3.4 is the only multiplexer/version exercised; Zellij, screen and nested tmux are out of scope. The detach leaves the private tmux session on its server, so the harness kills that server and verifies no matching process remains.
 - Automated checks read Xvfb pre-composite pixels only; real i3 focus behavior, picom blending and desktop tmux interaction remain manual owner checks.
 
+### Tmux orchestration verification (rejected 2026-12-25)
+
+The worker-reported evidence above is preserved, but the orchestrator did not accept the card. Independent reruns of `tests/tmux.sh` were not deterministic, so the card stays open.
+
+- Independent acceptance on `6f494f2`: `xvfb-run -a --server-args="-screen 0 1600x1000x24" env BITTY_BENCH_PRIVATE_X=1 tests/tmux.sh --plain` exited 0 three times, then exited 3 twice in the next three runs (`[ctrl_a] tmux #{pane_in_mode} is '1', want '0'`, then `tmux client child on a PTY never appeared`).
+- Loaded reruns (four local `yes` processes) failed in `[pane_keys]`, `[alt_enter]`, `[alt_q]`, `[modified]`, `[alt_w]`, `[ctrl_left]` and `[alt_a]` with unchanged tmux state or a missing proof file. A `/tmp` copy of the harness with 20 s deadlines and 2.5 s prompt waits still failed once at `[ctrl_left]`, so longer waits alone do not fix it.
+- Isolation: raw tmux 3.4 on a private PTY accepted 100/100 `CSI 27;3;106~` (`M-j`) and 100/100 `CSI 1;5D` (`C-Left`); Bitty accepted 200/200 synthetic plain keys on a private display. tmux key parsing, X event delivery and Bitty's ordinary input path are reliable when isolated.
+- In failing runs, the missing key was often present in Bitty's X queue (native `KeyPress` log) but never applied, and foreground detection logged `tmux=true` for every applied key. The diagnostic file instrumentation itself races, so the exact stall is unresolved; the observable failure is always stale or missing proof/state.
+- Commands rerun by the orchestrator: `env -u DISPLAY blood test` exit 0 (`picked=75 passed=75`), `blood check` exit 0, `blood lint` exit 0 (0 findings), `scripts/vendor --check` exit 0, `scripts/build --check --json` exit 0, `scripts/bench --xvfb --self-check` exit 0 (13 passed), `tests/fibonacci_check.py` exit 0 and `tests/history_check.py` exit 0. The card's own acceptance is the only failing check.
+- Next action: make the tmux acceptance free of fixed timing assumptions before `graphics`: wait for the tmux command prompt before typing, retry idempotent state-changing keys only after the expected state stays unchanged past a grace period, and provide a quiet-run requirement or per-run load guard. Rerun at least five consecutive passes, then restore the card checkbox.
+
 ### Review notes
 
-Next, implement the `graphics` card: transmit and display the Banger PNG fixtures through the Kitty graphics protocol, keep the bounded decoder, then hand the `BITTY_GRAPHICS=1` recognition to the separate `ranger-blood` checkout. Keep the tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
+Next, fix the `tmux` acceptance as described above, then implement the `graphics` card: transmit and display the Banger PNG fixtures through the Kitty graphics protocol, keep the bounded decoder, then hand the `BITTY_GRAPHICS=1` recognition to the separate `ranger-blood` checkout. Keep the tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 
