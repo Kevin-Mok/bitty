@@ -2,8 +2,9 @@
 /// `BITTY_WINDOW_DEMO_MS=<ms>` runs the window card's verification mode,
 /// `BITTY_RENDER_DEMO_MS=<ms>` runs the renderer card's VT/Xft demo
 /// (`BITTY_RENDER_STEP_MS` sets its dirty-row update delay), and
-/// `BITTY_SESSION_DEMO_MS=<ms>` runs the shell card's PTY session demo
-/// (`BITTY_SHELL` may pick another interactive program).
+/// `BITTY_SESSION_DEMO_MS=<ms>` runs the integrated shell/input session demo
+/// (`BITTY_SHELL` may pick another interactive program, `BITTY_PASTE_TEXT`
+/// with `BITTY_PASTE_MS` injects one demo bracketed paste).
 namespace bitty
 
 /// Release version: the one place the number lives.
@@ -38,6 +39,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             .Some(text) => text,
             .None => "",
         }
-        session_demo(session_demo_ms, shell)
+        let paste_text: str = match std.sys.Env.var("BITTY_PASTE_TEXT") {
+            .Some(text) => text,
+            .None => "",
+        }
+        let options: SessionOptions = SessionOptions {
+            program: shell,
+            paste_text: paste_text,
+            paste_ms: demo_ms("BITTY_PASTE_MS"),
+            ..default_session_options()
+        }
+        session_demo(session_demo_ms, options)
     }
 }

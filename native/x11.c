@@ -21,6 +21,33 @@
 #define BITTY_BG_G 30u
 #define BITTY_BG_B 30u
 
+/* Input event kinds shared with `native/x11.blood` and `app/input.blood`. */
+#define BITTY_INPUT_KEY 1u
+#define BITTY_INPUT_BUTTON 2u
+#define BITTY_INPUT_RELEASE 3u
+#define BITTY_INPUT_MOTION 4u
+#define BITTY_INPUT_FOCUS 5u
+
+/* Canonical modifier bits: shift, alt, ctrl, super, caps, num. */
+#define BITTY_MOD_SHIFT 1u
+#define BITTY_MOD_ALT 2u
+#define BITTY_MOD_CTRL 4u
+#define BITTY_MOD_SUPER 8u
+#define BITTY_MOD_CAPS 16u
+#define BITTY_MOD_NUM 32u
+
+#define BITTY_INPUT_CAP 256u
+
+typedef struct {
+    uint32_t kind;
+    uint32_t mods;
+    uint32_t keysym;
+    uint32_t button;
+    int32_t x;
+    int32_t y;
+    int32_t state;
+} BittyInputEvent;
+
 typedef struct BittyX11 BittyX11;
 
 struct BittyX11 {
@@ -36,6 +63,13 @@ struct BittyX11 {
     int mapped;
     uint32_t *pixels;
     size_t pixel_cap;
+    BittyInputEvent input[BITTY_INPUT_CAP];
+    uint32_t input_head;
+    uint32_t input_count;
+    BittyInputEvent last_input;
+    uint32_t damage;
+    int autopaint;
+    int focused;
 };
 
 static uint64_t bitty_now_ns(void) {
@@ -49,6 +83,51 @@ static BittyX11 *bitty_ctx(uint64_t handle) {
         return NULL;
     }
     return (BittyX11 *)(uintptr_t)handle;
+}
+
+static uint32_t bitty_mods(unsigned int state) {
+    uint32_t mods = 0u;
+    if ((state & ShiftMask) != 0u) {
+        mods |= BITTY_MOD_SHIFT;
+    }
+    if ((state & Mod1Mask) != 0u) {
+        mods |= BITTY_MOD_ALT;
+    }
+    if ((state & ControlMask) != 0u) {
+        mods |= BITTY_MOD_CTRL;
+    }
+    if ((state & Mod4Mask) != 0u) {
+        mods |= BITTY_MOD_SUPER;
+    }
+    if ((state & LockMask) != 0u) {
+        mods |= BITTY_MOD_CAPS;
+    }
+    if ((state & Mod2Mask) != 0u) {
+        mods |= BITTY_MOD_NUM;
+    }
+    return mods;
+}
+
+/* Bounded ring: when full, drop the oldest event so recent input survives. */
+static void bitty_input_push(BittyX11 *c, BittyInputEvent ev) {
+    if (c->input_count >= BITTY_INPUT_CAP) {
+        c->input_head = (c->input_head + 1u) % BITTY_INPUT_CAP;
+        c->input_count -= 1u;
+    }
+    c->input[(c->input_head + c->input_count) % BITTY_INPUT_CAP] = ev;
+    c->input_count += 1u;
+}
+
+static BittyInputEvent bitty_input_make(uint32_t kind) {
+    BittyInputEvent ev;
+    ev.kind = kind;
+    ev.mods = 0u;
+    ev.keysym = 0u;
+    ev.button = 0u;
+    ev.x = 0;
+    ev.y = 0;
+    ev.state = 0;
+    return ev;
 }
 
 static int bitty_fill(BittyX11 *c) {
@@ -120,6 +199,8 @@ static int bitty_drain(BittyX11 *c) {
             break;
         case MapNotify:
             c->mapped = 1;
+            /* No window manager under the test display: take focus so keys reach us. */
+            XSetInputFocus(c->dpy, c->win, RevertToParent, CurrentTime);
             repaint = 1;
             break;
         case UnmapNotify:
@@ -129,6 +210,49 @@ static int bitty_drain(BittyX11 *c) {
             c->mapped = 0;
             c->win = None;
             break;
+        case KeyPress: {
+            BittyInputEvent ev = bitty_input_make(BITTY_INPUT_KEY);
+            unsigned int state = event.xkey.state;
+            int index = ((state & (ShiftMask | LockMask)) != 0u) ? 1 : 0;
+            ev.mods = bitty_mods(state);
+            ev.keysym = (uint32_t)XLookupKeysym(&event.xkey, index);
+            ev.x = event.xkey.x;
+            ev.y = event.xkey.y;
+            bitty_input_push(c, ev);
+            break;
+        }
+        case ButtonPress:
+        case ButtonRelease: {
+            BittyInputEvent ev = bitty_input_make(event.type == ButtonPress ? BITTY_INPUT_BUTTON
+                                                                           : BITTY_INPUT_RELEASE);
+            ev.mods = bitty_mods(event.xbutton.state);
+            ev.button = (uint32_t)event.xbutton.button;
+            ev.x = event.xbutton.x;
+            ev.y = event.xbutton.y;
+            bitty_input_push(c, ev);
+            break;
+        }
+        case MotionNotify: {
+            BittyInputEvent ev = bitty_input_make(BITTY_INPUT_MOTION);
+            ev.mods = bitty_mods(event.xmotion.state);
+            ev.x = event.xmotion.x;
+            ev.y = event.xmotion.y;
+            bitty_input_push(c, ev);
+            break;
+        }
+        case FocusIn: {
+            BittyInputEvent ev = bitty_input_make(BITTY_INPUT_FOCUS);
+            c->focused = 1;
+            ev.state = 1;
+            bitty_input_push(c, ev);
+            break;
+        }
+        case FocusOut: {
+            BittyInputEvent ev = bitty_input_make(BITTY_INPUT_FOCUS);
+            c->focused = 0;
+            bitty_input_push(c, ev);
+            break;
+        }
         case ClientMessage:
             if ((Atom)event.xclient.data.l[0] == XInternAtom(c->dpy, "WM_DELETE_WINDOW", False)) {
                 return -2;
@@ -140,7 +264,10 @@ static int bitty_drain(BittyX11 *c) {
     }
     if (repaint != 0) {
         bitty_update_geometry(c);
-        bitty_fill(c);
+        c->damage += 1u;
+        if (c->autopaint != 0) {
+            bitty_fill(c);
+        }
     }
     return 0;
 }
@@ -171,6 +298,7 @@ uint64_t bitty_x11_create(uint32_t width, uint32_t height, uint8_t alpha) {
     c->width = width;
     c->height = height;
     c->alpha = alpha;
+    c->autopaint = 1;
     c->colormap = XCreateColormap(dpy, RootWindow(dpy, screen), vinfo.visual, AllocNone);
     if (c->colormap == None) {
         free(c);
@@ -182,7 +310,8 @@ uint64_t bitty_x11_create(uint32_t width, uint32_t height, uint8_t alpha) {
     attrs.colormap = c->colormap;
     attrs.border_pixel = 0;
     attrs.background_pixel = 0;
-    attrs.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask;
+    attrs.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | ButtonPressMask
+                     | ButtonReleaseMask | PointerMotionMask | FocusChangeMask;
     int x = (DisplayWidth(dpy, screen) - (int)width) / 2;
     int y = (DisplayHeight(dpy, screen) - (int)height) / 2;
     c->win = XCreateWindow(dpy, RootWindow(dpy, screen), x, y, width, height, 0,
@@ -370,4 +499,80 @@ int32_t bitty_x11_set_alpha(uint64_t handle, uint8_t alpha) {
     }
     c->alpha = alpha;
     return bitty_fill(c) == 0 ? 0 : 2;
+}
+
+/* --- input queue ------------------------------------------------------- */
+
+uint32_t bitty_x11_input_pending(uint64_t handle) {
+    BittyX11 *c = bitty_ctx(handle);
+    return c == NULL ? 0u : c->input_count;
+}
+
+/* Pop the oldest input event; returns its kind (0 when the queue is empty). */
+int32_t bitty_x11_input_next(uint64_t handle) {
+    BittyX11 *c = bitty_ctx(handle);
+    if (c == NULL || c->input_count == 0u) {
+        return 0;
+    }
+    c->last_input = c->input[c->input_head];
+    c->input_head = (c->input_head + 1u) % BITTY_INPUT_CAP;
+    c->input_count -= 1u;
+    return (int32_t)c->last_input.kind;
+}
+
+uint32_t bitty_x11_input_mods(uint64_t handle) {
+    BittyX11 *c = bitty_ctx(handle);
+    return c == NULL ? 0u : c->last_input.mods;
+}
+
+uint32_t bitty_x11_input_keysym(uint64_t handle) {
+    BittyX11 *c = bitty_ctx(handle);
+    return c == NULL ? 0u : c->last_input.keysym;
+}
+
+uint32_t bitty_x11_input_button(uint64_t handle) {
+    BittyX11 *c = bitty_ctx(handle);
+    return c == NULL ? 0u : c->last_input.button;
+}
+
+int32_t bitty_x11_input_x(uint64_t handle) {
+    BittyX11 *c = bitty_ctx(handle);
+    return c == NULL ? 0 : c->last_input.x;
+}
+
+int32_t bitty_x11_input_y(uint64_t handle) {
+    BittyX11 *c = bitty_ctx(handle);
+    return c == NULL ? 0 : c->last_input.y;
+}
+
+/* 1 after FocusIn, 0 after FocusOut. */
+int32_t bitty_x11_input_state(uint64_t handle) {
+    BittyX11 *c = bitty_ctx(handle);
+    return c == NULL ? 0 : c->last_input.state;
+}
+
+int32_t bitty_x11_focused(uint64_t handle) {
+    BittyX11 *c = bitty_ctx(handle);
+    return c == NULL ? 0 : c->focused;
+}
+
+/* Repaint requests since the last call; the caller owns repainting. */
+uint32_t bitty_x11_damage(uint64_t handle) {
+    BittyX11 *c = bitty_ctx(handle);
+    if (c == NULL) {
+        return 0u;
+    }
+    uint32_t count = c->damage;
+    c->damage = 0u;
+    return count;
+}
+
+/* 1 keeps the built-in flat background repaint; 0 hands repaints to the renderer. */
+int32_t bitty_x11_set_autopaint(uint64_t handle, int32_t on) {
+    BittyX11 *c = bitty_ctx(handle);
+    if (c == NULL) {
+        return 1;
+    }
+    c->autopaint = on != 0 ? 1 : 0;
+    return 0;
 }

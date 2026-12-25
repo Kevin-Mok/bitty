@@ -223,7 +223,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] window
 - [x] shell
 - [x] renderer
-- [ ] input
+- [x] input
 - [ ] appearance
 - [ ] history
 - [ ] fibonacci
@@ -368,9 +368,46 @@ Accepted risks:
 - Automated checks read Xvfb's pre-composite pixels only; real-desktop transparency, picom blending and multi-monitor behavior remain manual owner checks.
 - Xft may use subpixel antialiasing, so text assertions use relaxed luminance/alpha thresholds and pixel counts rather than exact fringes.
 
+### Input card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19, Fish 3.7.0 and a private Xvfb display. The owner's desktop was never targeted and every input injection was an `XSendEvent` to Bitty's own window (no `XTest`, focus warp or pointer warp); the keyboard case never piped stdin.
+
+- RED: `env -u DISPLAY blood test` exited 2 with `refused=1` and unbound `event_bytes`, `mouse_event` and `INPUT_KEY` before `app/input.blood` existed.
+- Checks: `env -u DISPLAY blood test` exited 0 with `picked=23 passed=23 failed=0 refused=0`; `blood check` exited 0; `blood lint` exited 0 with `0 lint findings`; `scripts/vendor --check` exited 0 with the pinned pty/vt/ui.tokens digests.
+- Build and smoke: `env -u DISPLAY scripts/build --check --json` exited 0 with `"ok":true`, silent 0-byte stdout/stderr and exit 0.
+- Acceptance: `xvfb-run -a --server-args="-screen 0 1280x800x24" env BITTY_BENCH_PRIVATE_X=1 python3 tests/input_check.py --plain --json` exited 0 with `"ok":true`.
+  * Keyboard: typed `touch <proof>` plus Return into Fish purely through X11 key events; Fish created the file on PTY slave `/dev/pts/55`. The rendered window had 42,579 bright text pixels in 588 distinct colours at 960x600, proving session output reaches `bitty.View` and Xft.
+  * Replies: the test shell requested `CSI 6 n`; Bitty's VT queued `\x1b[1;1R` and wrote it back to the PTY (`cpr.proof`), in raw termios mode.
+  * Focus: after the shell enabled `?1004`, `FocusOut`/`FocusIn` produced `\x1b[O`/`\x1b[I`.
+  * Mouse: a press and release at cell `(5,3)` produced X10 reports `[27,91,77,32,38,36]` and `[27,91,77,35,38,36]` after `?1000` was enabled.
+  * Bracketed paste: after `?2004` was enabled, `BITTY_PASTE_TEXT=bitty-paste-42` was wrapped as `ESC[200~…ESC[201~` and captured by the shell.
+  * Cleanup: both runs exited 0, reaped the shell child and left no mapped window.
+- Non-vacuity, scratch build `/tmp/opencode/bitty-input-mut`:
+  * `bitty_x11_input_next` forced to 0 failed with `[fail] X11 key events never reached Fish (no proof file)`, exit 3.
+  * Mouse `ButtonPress`/`ButtonRelease` pushes removed failed with `[fail] missing proofs: mouse_press.proof, mouse_release.proof`, exit 3, while CPR, focus and paste still passed.
+- Guards: `DISPLAY=:1 tests/input_check.py` and bare `xvfb-run -a` without `BITTY_BENCH_PRIVATE_X=1` each exited 4 with `refusing:` before observing or injecting input.
+- Regressions: `tests/window_check.py` exited 0 (`[ok] transparent ARGB window opened, resized and closed`); `tests/session_check.py` exited 0 (`[ok] Fish session starts, accepts typed input, exits and reaps cleanly`); `tests/render_check.py` exited 0 (`[ok] VT cells, colours, Unicode, cursor and dirty rows rendered through Xft`); `scripts/bench --xvfb --self-check` exited 0 with `13 passed`.
+
+Implementation notes and deviations:
+
+- `native/x11.c` now owns a bounded 256-event input ring (`bitty_x11_input_next` plus field accessors) for KeyPress, ButtonPress/Release, MotionNotify and FocusIn/Out, translates the X11 state mask to canonical modifier bits in C, selects the shifted keysym index for Shift/Caps, and takes input focus on MapNotify so keys reach a WM-less Xvfb window. It also gained `bitty_x11_damage` and `bitty_x11_set_autopaint` so the session can hand repaints to the renderer instead of the flat background fill.
+- `app/input.blood` is pure mapping plus encoding: keysyms cover Latin-1, Unicode keysyms, controls, keypad, arrows, Home/End/PageUp/PageDown/Insert/Delete and F1–F35; mouse buttons map 1–7 to Left/Middle/Right/wheels and use measured cell metrics; `event_bytes` encodes through `vt.Terminal` with Alt-as-Meta and emits nothing for unmapped keys.
+- `app/session.blood` now integrates the shell, VT and renderer: it measures Xft metrics, sizes the PTY with `grid_for_metrics` (replacing the shell card's approximate 8x16 `grid_for`), feeds PTY bytes into `bitty.View`, writes every `vt.Event.Reply` back to the PTY, encodes queued X11 events, resizes the PTY/grid on ConfigureNotify, and injects one demo paste. `SessionOptions`/`default_session_options` replace `SessionSpec`; `SESSION_RENDER_FAILED` (5) names the new surface stage.
+- `app/main.blood` wires `BITTY_PASTE_TEXT` and `BITTY_PASTE_MS` into the session options.
+- `tests/input_check.py` is the card acceptance harness and `tests/input_shell.py` its deterministic raw-mode test shell; both refuse any display not served by a local Xvfb. These are declared test additions beyond the card's four owned app/native paths.
+
+Accepted risks:
+
+- Key release and repeat are not queued; the Kitty keyboard protocol's event-type reporting and arbitrary key repeats stay unimplemented, and Caps Lock only selects the shifted keysym rather than applying XKB state.
+- The paste payload comes from `BITTY_PASTE_TEXT`, not the PRIMARY selection; the `history` card owns real selection and clipboard paste. Mouse motion is not exercised because X10 tracking rejects moves.
+- `XSetInputFocus` on MapNotify may be overridden or fought by a real window manager; focus behavior on the owner's i3 desktop is unverified. Xvfb focus transitions are synthetic `XSetInputFocus` calls, not pointer-driven.
+- The harness hardcodes measured 16x32 cells for the expected mouse column/row; a different font changes the expected values even though the routing stays correct.
+- Host-level shortcuts (Alt+W, Alt+H/J/K/L, Ctrl+Left/Right, Ctrl+Shift+C) and tmux forwarding belong to the `tmux` and `fibonacci` cards; this card only proves the raw VT routing underneath.
+- Automated checks still read Xvfb pre-composite pixels; real-desktop transparency, picom blending and multi-monitor behavior remain manual owner checks.
+
 ### Review notes
 
-Next, implement the `input` card: route X11 keyboard, mouse, focus and bracketed paste into the PTY, then feed the drained bytes into `bitty.View` so the shell session renders for real. Session integration should also replace the shell card's approximate 8x16 PTY grid with `grid_for_metrics` and the measured Xft metrics.
+Next, implement the `appearance` card: match the desktop font, opacity, palette, cursor and zoom, then keep the input card's measured metrics and reply path intact. Session integration replaced the shell card's approximate 8x16 PTY grid with `grid_for_metrics`; real keyboard, mouse, focus and bracketed paste now render through `bitty.View`.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 

@@ -1,0 +1,182 @@
+/// Input card: map X11 key, button, motion and focus events onto Blood VT input
+/// bytes, and expose the constants that `native/x11.c` reports. Mappings and
+/// encoders stay pure so tests run without X11; `session` owns the event pump,
+/// the PTY writes and the reply routing back from the VT.
+namespace bitty
+
+/// Event kinds reported by `native.X11.input_next`.
+pub const INPUT_KEY: u32 = 1u32
+pub const INPUT_BUTTON: u32 = 2u32
+pub const INPUT_RELEASE: u32 = 3u32
+pub const INPUT_MOTION: u32 = 4u32
+pub const INPUT_FOCUS: u32 = 5u32
+
+/// Canonical modifier bits `native/x11.c` derives from the X11 state mask.
+pub const MOD_SHIFT: u32 = 1u32
+pub const MOD_ALT: u32 = 2u32
+pub const MOD_CTRL: u32 = 4u32
+pub const MOD_SUPER: u32 = 8u32
+pub const MOD_CAPS: u32 = 16u32
+pub const MOD_NUM: u32 = 32u32
+
+/// X keysym constants that have no plain character equivalent.
+priv const KS_BACKSPACE: u32 = 0xFF08u32
+priv const KS_TAB: u32 = 0xFF09u32
+priv const KS_RETURN: u32 = 0xFF0Du32
+priv const KS_ESCAPE: u32 = 0xFF1Bu32
+priv const KS_HOME: u32 = 0xFF50u32
+priv const KS_LEFT: u32 = 0xFF51u32
+priv const KS_UP: u32 = 0xFF52u32
+priv const KS_RIGHT: u32 = 0xFF53u32
+priv const KS_DOWN: u32 = 0xFF54u32
+priv const KS_PAGE_UP: u32 = 0xFF55u32
+priv const KS_PAGE_DOWN: u32 = 0xFF56u32
+priv const KS_END: u32 = 0xFF57u32
+priv const KS_INSERT: u32 = 0xFF63u32
+priv const KS_DELETE: u32 = 0xFFFFu32
+priv const KS_ISO_LEFT_TAB: u32 = 0xFFE1u32
+priv const KS_KP_TAB: u32 = 0xFF89u32
+priv const KS_KP_ENTER: u32 = 0xFF8Du32
+priv const KS_KP_MULTIPLY: u32 = 0xFFAAu32
+priv const KS_KP_ADD: u32 = 0xFFABu32
+priv const KS_KP_SUBTRACT: u32 = 0xFFADu32
+priv const KS_KP_DECIMAL: u32 = 0xFFAEu32
+priv const KS_KP_DIVIDE: u32 = 0xFFAFu32
+priv const KS_KP_0: u32 = 0xFFB0u32
+priv const KS_KP_9: u32 = 0xFFB9u32
+priv const KS_F1: u32 = 0xFFBEu32
+priv const KS_F35: u32 = 0xFFE0u32
+priv const UNICODE_KEYSYM_BASE: u32 = 0x0100_0000u32
+
+/// Convert the canonical bit mask into the VT encoder's modifier struct.
+pub fn mods_from_bits(bits: u32) -> vt.KeyMods {
+    vt.KeyMods {
+        shift: (bits & MOD_SHIFT) != 0u32,
+        alt: (bits & MOD_ALT) != 0u32,
+        ctrl: (bits & MOD_CTRL) != 0u32,
+        super_key: (bits & MOD_SUPER) != 0u32,
+        caps_lock: (bits & MOD_CAPS) != 0u32,
+        num_lock: (bits & MOD_NUM) != 0u32,
+        alt_side: .Either,
+    }
+}
+
+/// Map one X11 keysym to a logical VT key. Shifted keysyms are resolved by the
+/// caller (it reads the shifted keysym index), so this stays layout-agnostic.
+pub fn key_from_keysym(keysym: u32) -> Option<vt.Key> {
+    if keysym >= KS_F1 && keysym <= KS_F35 {
+        return .Some(vt.Key.F((keysym - KS_F1).to_u8() + 1u8))
+    }
+    if keysym >= KS_KP_0 && keysym <= KS_KP_9 {
+        return .Some(vt.Key.Char(48u32 + (keysym - KS_KP_0)))
+    }
+    if keysym >= UNICODE_KEYSYM_BASE {
+        let cp: u32 = keysym - UNICODE_KEYSYM_BASE
+        if cp >= 0x20u32 && cp <= 0x10_FFFFu32 {
+            return .Some(vt.Key.Char(cp))
+        }
+        return .None
+    }
+    match keysym {
+        KS_BACKSPACE => .Some(vt.Key.Backspace),
+        KS_TAB => .Some(vt.Key.Tab),
+        KS_ISO_LEFT_TAB => .Some(vt.Key.Tab),
+        KS_KP_TAB => .Some(vt.Key.Tab),
+        KS_RETURN => .Some(vt.Key.Enter),
+        KS_KP_ENTER => .Some(vt.Key.Enter),
+        KS_ESCAPE => .Some(vt.Key.Escape),
+        KS_HOME => .Some(vt.Key.Home),
+        KS_LEFT => .Some(vt.Key.Left),
+        KS_UP => .Some(vt.Key.Up),
+        KS_RIGHT => .Some(vt.Key.Right),
+        KS_DOWN => .Some(vt.Key.Down),
+        KS_PAGE_UP => .Some(vt.Key.PageUp),
+        KS_PAGE_DOWN => .Some(vt.Key.PageDown),
+        KS_END => .Some(vt.Key.End),
+        KS_INSERT => .Some(vt.Key.Insert),
+        KS_DELETE => .Some(vt.Key.Delete),
+        KS_KP_MULTIPLY => .Some(vt.Key.Char(42u32)),
+        KS_KP_ADD => .Some(vt.Key.Char(43u32)),
+        KS_KP_SUBTRACT => .Some(vt.Key.Char(45u32)),
+        KS_KP_DECIMAL => .Some(vt.Key.Char(46u32)),
+        KS_KP_DIVIDE => .Some(vt.Key.Char(47u32)),
+        _ => {
+            if keysym >= 0x20u32 && keysym <= 0x7Eu32 {
+                .Some(vt.Key.Char(keysym))
+            } else if keysym >= 0xA0u32 && keysym <= 0xFFu32 {
+                .Some(vt.Key.Char(keysym))
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Map an X11 button number onto the VT report button.
+pub fn mouse_button(button: u32) -> vt.MouseButton {
+    match button {
+        1u32 => vt.MouseButton.Left,
+        2u32 => vt.MouseButton.Middle,
+        3u32 => vt.MouseButton.Right,
+        4u32 => vt.MouseButton.WheelUp,
+        5u32 => vt.MouseButton.WheelDown,
+        6u32 => vt.MouseButton.WheelLeft,
+        7u32 => vt.MouseButton.WheelRight,
+        0u32 => vt.MouseButton.None,
+        _ => vt.MouseButton.Extra((button - 8u32).to_u8()),
+    }
+}
+
+/// Build a VT mouse event from window pixels and the measured cell size.
+pub fn mouse_event(kind: u32, button: u32, x: i32, y: i32, mods_bits: u32,
+                   cell_w: u32, cell_h: u32) -> vt.MouseEvent {
+    let cw: u32 = if cell_w == 0u32 { 1u32 } else { cell_w }
+    let ch: u32 = if cell_h == 0u32 { 1u32 } else { cell_h }
+    let px: u32 = if x < 0i32 { 0u32 } else { x.to_u32() }
+    let py: u32 = if y < 0i32 { 0u32 } else { y.to_u32() }
+    let action: vt.MouseAction = if kind == INPUT_MOTION {
+        .Move
+    } else if kind == INPUT_BUTTON {
+        .Press
+    } else {
+        .Release
+    }
+    let mapped: vt.MouseButton = if kind == INPUT_MOTION {
+        vt.MouseButton.None
+    } else {
+        mouse_button(button)
+    }
+    vt.MouseEvent {
+        button: mapped,
+        action,
+        mods: mods_from_bits(mods_bits),
+        col: (px / cw).to_u64(),
+        row: (py / ch).to_u64(),
+        px_x: px,
+        px_y: py,
+    }
+}
+
+/// Encode one queued X11 event for the PTY. Alt acts as Meta on Linux (xterm
+/// sends `ESC` + key), and unmapped keys encode nothing so the PTY is untouched.
+pub fn event_bytes(term: vt.Terminal, kind: u32, keysym: u32, mods_bits: u32,
+                   button: u32, x: i32, y: i32, state: i32,
+                   cell_w: u32, cell_h: u32) -> std.bytes.Bytes {
+    match kind {
+        INPUT_KEY => match key_from_keysym(keysym) {
+            .Some(key) => {
+                let ev: vt.KeyEvent = vt.KeyEvent {
+                    key,
+                    mods: mods_from_bits(mods_bits),
+                }
+                term.encode_key(ev, .Both)
+            },
+            .None => std.bytes.Bytes.new(),
+        },
+        INPUT_BUTTON | INPUT_RELEASE | INPUT_MOTION => {
+            term.encode_mouse(mouse_event(kind, button, x, y, mods_bits, cell_w, cell_h))
+        },
+        INPUT_FOCUS => term.encode_focus(state != 0i32),
+        _ => std.bytes.Bytes.new(),
+    }
+}

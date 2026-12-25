@@ -1,0 +1,185 @@
+/// Input card regression: X11 events map onto Blood VT encoders without X11.
+namespace bitty
+
+priv fn mapped_key(keysym: u32) -> vt.Key {
+    match key_from_keysym(keysym) {
+        .Some(key) => key,
+        .None => vt.Key.Escape,
+    }
+}
+
+test "keysym map covers text, controls, special and Unicode keys" {
+    assert mapped_key(0x0074u32) is vt.Key.Char(116u32)
+    assert mapped_key(0x0020u32) is vt.Key.Char(32u32)
+    assert mapped_key(0x00E9u32) is vt.Key.Char(0xE9u32)
+    assert mapped_key(0x0100_00E9u32) is vt.Key.Char(0xE9u32)
+    assert mapped_key(0xFF0Du32) is vt.Key.Enter
+    assert mapped_key(0xFF08u32) is vt.Key.Backspace
+    assert mapped_key(0xFF09u32) is vt.Key.Tab
+    assert mapped_key(0xFFE1u32) is vt.Key.Tab
+    assert mapped_key(0xFF1Bu32) is vt.Key.Escape
+    assert mapped_key(0xFF50u32) is vt.Key.Home
+    assert mapped_key(0xFF57u32) is vt.Key.End
+    assert mapped_key(0xFF51u32) is vt.Key.Left
+    assert mapped_key(0xFF52u32) is vt.Key.Up
+    assert mapped_key(0xFF53u32) is vt.Key.Right
+    assert mapped_key(0xFF54u32) is vt.Key.Down
+    assert mapped_key(0xFF55u32) is vt.Key.PageUp
+    assert mapped_key(0xFF56u32) is vt.Key.PageDown
+    assert mapped_key(0xFF63u32) is vt.Key.Insert
+    assert mapped_key(0xFFFFu32) is vt.Key.Delete
+    assert mapped_key(0xFFBEu32) is vt.Key.F(1u8)
+    assert mapped_key(0xFFC9u32) is vt.Key.F(12u8)
+    assert mapped_key(0xFFE0u32) is vt.Key.F(35u8)
+    assert key_from_keysym(0xFF7Fu32) is .None
+}
+
+test "keypad keys reuse the plain text and control keys" {
+    assert mapped_key(0xFF8Du32) is vt.Key.Enter
+    assert mapped_key(0xFFB0u32) is vt.Key.Char(48u32)
+    assert mapped_key(0xFFB9u32) is vt.Key.Char(57u32)
+    assert mapped_key(0xFFAEu32) is vt.Key.Char(46u32)
+    assert mapped_key(0xFFAFu32) is vt.Key.Char(47u32)
+    assert mapped_key(0xFFAAu32) is vt.Key.Char(42u32)
+    assert mapped_key(0xFFADu32) is vt.Key.Char(45u32)
+    assert mapped_key(0xFFABu32) is vt.Key.Char(43u32)
+}
+
+test "modifier bits map to VT key mods" {
+    let mods: vt.KeyMods = mods_from_bits(MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER | MOD_CAPS | MOD_NUM)
+    assert mods.shift
+    assert mods.ctrl
+    assert mods.alt
+    assert mods.super_key
+    assert mods.caps_lock
+    assert mods.num_lock
+    let none: vt.KeyMods = mods_from_bits(0u32)
+    assert !none.shift
+    assert !none.ctrl
+}
+
+test "control, alt, shift and special keys encode through the VT" {
+    let term: vt.Terminal = vt.Terminal.new(8u64, 24u64)
+    let ctrl_t: std.bytes.Bytes = event_bytes(term, INPUT_KEY, 0x0074u32, MOD_CTRL, 0u32, 0i32, 0i32, 0i32, 16u32, 32u32)
+    assert ctrl_t.len() == 1u64
+    assert ctrl_t.view_of()[0u64] == 0x14u8
+
+    let alt_a: std.bytes.Bytes = event_bytes(term, INPUT_KEY, 0x0061u32, MOD_ALT, 0u32, 0i32, 0i32, 0i32, 16u32, 32u32)
+    assert alt_a.len() == 2u64
+    assert alt_a.view_of()[0u64] == 0x1Bu8
+    assert alt_a.view_of()[1u64] == 0x61u8
+
+    let shift_a: std.bytes.Bytes = event_bytes(term, INPUT_KEY, 0x0041u32, MOD_SHIFT, 0u32, 0i32, 0i32, 0i32, 16u32, 32u32)
+    assert shift_a.len() == 1u64
+    assert shift_a.view_of()[0u64] == 0x41u8
+
+    let escape: std.bytes.Bytes = event_bytes(term, INPUT_KEY, 0xFF1Bu32, 0u32, 0u32, 0i32, 0i32, 0i32, 16u32, 32u32)
+    assert escape.len() == 1u64
+    assert escape.view_of()[0u64] == 0x1Bu8
+
+    let unmapped: std.bytes.Bytes = event_bytes(term, INPUT_KEY, 0xFF7Fu32, 0u32, 0u32, 0i32, 0i32, 0i32, 16u32, 32u32)
+    assert unmapped.len() == 0u64
+}
+
+test "mouse events map buttons, action and cell coordinates" {
+    let press: vt.MouseEvent = mouse_event(INPUT_BUTTON, 1u32, 5i32 * 16i32 + 8i32, 3i32 * 32i32 + 16i32, 0u32, 16u32, 32u32)
+    assert press.button is vt.MouseButton.Left
+    assert press.action is vt.MouseAction.Press
+    assert press.col == 5u64
+    assert press.row == 3u64
+    assert press.px_x == 88u32
+    assert press.px_y == 112u32
+
+    let release: vt.MouseEvent = mouse_event(INPUT_RELEASE, 3u32, -4i32, -9i32, MOD_SHIFT, 16u32, 32u32)
+    assert release.button is vt.MouseButton.Right
+    assert release.action is vt.MouseAction.Release
+    assert release.col == 0u64
+    assert release.row == 0u64
+    assert release.mods.shift
+
+    let dragged: vt.MouseEvent = mouse_event(INPUT_MOTION, 0u32, 32i32, 64i32, 0u32, 16u32, 32u32)
+    assert dragged.button is vt.MouseButton.None
+    assert dragged.action is vt.MouseAction.Move
+    assert dragged.col == 2u64
+    assert dragged.row == 2u64
+
+    let wheel: vt.MouseEvent = mouse_event(INPUT_BUTTON, 4u32, 0i32, 0i32, 0u32, 0u32, 0u32)
+    assert wheel.button is vt.MouseButton.WheelUp
+    assert mouse_button(5u32) is vt.MouseButton.WheelDown
+    assert mouse_button(6u32) is vt.MouseButton.WheelLeft
+    assert mouse_button(7u32) is vt.MouseButton.WheelRight
+    assert mouse_button(2u32) is vt.MouseButton.Middle
+    assert mouse_button(9u32) is vt.MouseButton.Extra(1u8)
+}
+
+test "mouse reports follow the terminal's tracking mode" {
+    let term: vt.Terminal = vt.Terminal.new(8u64, 24u64)
+    let off: std.bytes.Bytes = event_bytes(term, INPUT_BUTTON, 0u32, 0u32, 1u32, 0i32, 0i32, 0i32, 16u32, 32u32)
+    assert off.len() == 0u64
+
+    term.feed_str("\x1b[?1000h")
+    let on: std.bytes.Bytes = event_bytes(term, INPUT_BUTTON, 0u32, 0u32, 1u32, 88i32, 112i32, 0i32, 16u32, 32u32)
+    assert on.len() == 6u64
+    assert on.view_of()[0u64] == 0x1Bu8
+    assert on.view_of()[1u64] == 0x5Bu8
+    assert on.view_of()[2u64] == 0x4Du8
+    assert on.view_of()[3u64] == 0x20u8
+    assert on.view_of()[4u64] == 0x26u8
+    assert on.view_of()[5u64] == 0x24u8
+}
+
+test "focus reports follow the terminal's focus mode" {
+    let term: vt.Terminal = vt.Terminal.new(8u64, 24u64)
+    assert event_bytes(term, INPUT_FOCUS, 0u32, 0u32, 0u32, 0i32, 0i32, 1i32, 16u32, 32u32).len() == 0u64
+
+    term.feed_str("\x1b[?1004h")
+    let inside: std.bytes.Bytes = event_bytes(term, INPUT_FOCUS, 0u32, 0u32, 0u32, 0i32, 0i32, 1i32, 16u32, 32u32)
+    assert inside.len() == 3u64
+    assert inside.view_of()[0u64] == 0x1Bu8
+    assert inside.view_of()[1u64] == 0x5Bu8
+    assert inside.view_of()[2u64] == 0x49u8
+
+    let outside: std.bytes.Bytes = event_bytes(term, INPUT_FOCUS, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, 16u32, 32u32)
+    assert outside.len() == 3u64
+    assert outside.view_of()[2u64] == 0x4Fu8
+}
+
+test "bracketed paste wraps only when the terminal enabled it" {
+    let term: vt.Terminal = vt.Terminal.new(8u64, 24u64)
+    let plain: std.bytes.Bytes = term.encode_paste("hi")
+    assert plain.len() == 2u64
+
+    term.feed_str("\x1b[?2004h")
+    let wrapped: std.bytes.Bytes = term.encode_paste("hi")
+    assert wrapped.len() == 2u64 + 6u64 + 6u64
+    assert wrapped.view_of()[0u64] == 0x1Bu8
+    assert wrapped.view_of()[1u64] == 0x5Bu8
+    assert wrapped.view_of()[2u64] == 0x32u8
+    assert wrapped.view_of()[3u64] == 0x30u8
+    assert wrapped.view_of()[4u64] == 0x30u8
+    assert wrapped.view_of()[5u64] == 0x7Eu8
+}
+
+test "cursor position report becomes a queued terminal reply" {
+    let term: vt.Terminal = vt.Terminal.new(8u64, 24u64)
+    term.feed_str("\x1b[6n")
+    let events: std.Vec<vt.Event> = std.Vec.new<vt.Event>()
+    term.drain_events(mut events)
+    assert events.len() == 1u64
+    match events[0u64] {
+        .Reply(bytes) => {
+            assert bytes.len() == 6u64
+            assert bytes.view_of()[0u64] == 0x1Bu8
+            assert bytes.view_of()[5u64] == 0x52u8
+        },
+        _ => assert false,
+    }
+}
+
+test "input status codes and kinds stay stable" {
+    assert INPUT_KEY == 1u32
+    assert INPUT_BUTTON == 2u32
+    assert INPUT_RELEASE == 3u32
+    assert INPUT_MOTION == 4u32
+    assert INPUT_FOCUS == 5u32
+}

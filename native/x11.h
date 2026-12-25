@@ -26,6 +26,21 @@ uint64_t bitty_x11_window(uint64_t handle);
 int32_t bitty_x11_mapped(uint64_t handle);
 int32_t bitty_x11_set_alpha(uint64_t handle, uint8_t alpha);
 
+/* Input queue scenarios: pop the oldest event and then read its fields. */
+uint32_t bitty_x11_input_pending(uint64_t handle);
+int32_t bitty_x11_input_next(uint64_t handle); /* kind, 0 when empty */
+uint32_t bitty_x11_input_mods(uint64_t handle);
+uint32_t bitty_x11_input_keysym(uint64_t handle);
+uint32_t bitty_x11_input_button(uint64_t handle);
+int32_t bitty_x11_input_x(uint64_t handle);
+int32_t bitty_x11_input_y(uint64_t handle);
+int32_t bitty_x11_input_state(uint64_t handle); /* focus: 1 in, 0 out */
+int32_t bitty_x11_focused(uint64_t handle);
+/* Repaint requests since the last call, then reset. */
+uint32_t bitty_x11_damage(uint64_t handle);
+/* 0 hands repaints to a renderer; 1 restores the flat background repaint. */
+int32_t bitty_x11_set_autopaint(uint64_t handle, int32_t on);
+
 #ifdef __cplusplus
 }
 #endif

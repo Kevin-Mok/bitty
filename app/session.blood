@@ -1,8 +1,9 @@
-/// Shell card: an interactive Fish PTY session hosted in the window card's
-/// handle. The demo (wired from `main` through `BITTY_SESSION_DEMO_MS`) opens
-/// the window, spawns the shell, forwards demo stdin to the PTY, drains shell
-/// output and reaps the child on every exit path. Rendering the cells belongs
-/// to the renderer card.
+/// Shell and input integration: an interactive Blood PTY session hosted in the
+/// window card's ARGB window, painted through the renderer card's Xft surface.
+/// The demo (wired from `main` through `BITTY_SESSION_DEMO_MS`) opens the window,
+/// measures glyph metrics, spawns the shell, routes X11 key, mouse and focus
+/// events into the PTY, feeds shell output into the VT emulator, writes terminal
+/// replies back to the PTY and reaps the child on every exit path.
 namespace bitty
 
 pub const SESSION_OK: u8 = 0u8
@@ -10,26 +11,20 @@ pub const SESSION_SPAWN_FAILED: u8 = 1u8
 pub const SESSION_WINDOW_FAILED: u8 = 2u8
 pub const SESSION_IO_FAILED: u8 = 3u8
 pub const SESSION_CLOSE_FAILED: u8 = 4u8
+pub const SESSION_RENDER_FAILED: u8 = 5u8
 
-/// The shell a session starts. Tests pin the default; the demo may override it
-/// through `BITTY_SHELL` for non-vacuity checks.
-pub struct SessionSpec {
+/// The session a demo run starts. `program` defaults to the plan's Fish shell;
+/// tests pin it, and `main` may override the program through `BITTY_SHELL`.
+/// `paste_text`/`paste_ms` inject one demo paste after the spawn so the
+/// bracketed-paste path can be proven end to end.
+pub struct SessionOptions {
     program: str = "fish",
+    paste_text: str = "",
+    paste_ms: u64 = 0u64,
 }
 
-pub fn default_session_spec() -> SessionSpec {
-    SessionSpec {}
-}
-
-/// Approximate cell grid for the PTY: 8x16 pixel cells, clamped to the plan's
-/// minimum usable tile. The renderer card replaces this with real font metrics.
-pub fn grid_for(width: u32, height: u32) -> (u16, u16) {
-    let cols: u32 = width / 8u32
-    let rows: u32 = height / 16u32
-    (
-        if cols < 24u32 { 24u32 } else { cols }.to_u16(),
-        if rows < 8u32 { 8u32 } else { rows }.to_u16(),
-    )
+pub fn default_session_options() -> SessionOptions {
+    SessionOptions {}
 }
 
 @derive(Copy)
@@ -49,7 +44,20 @@ priv fn read_session(mut p: pty.Pty, mut rx: std.bytes.Bytes) -> ReadOutcome nee
     }
 }
 
-/// Forwards any demo stdin bytes to the PTY. The session check pipes a typed
+/// Write encoded input/reply bytes to the PTY; an empty buffer is a no-op.
+priv fn write_pty(mut p: pty.Pty, bytes: std.bytes.Bytes) -> bool needs { pty.PtySys, std.os.Libc } {
+    if bytes.len() == 0u64 {
+        return true
+    }
+    try {
+        p.write_all(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Forward any demo stdin bytes to the PTY. The session check pipes a typed
 /// command in and requires the shell to create a file, so this path is real
 /// input, not a synthetic self-test. A closed stdin is not an error.
 priv fn feed_stdin(mut p: pty.Pty) -> bool needs { pty.PtySys, std.os.Libc } {
@@ -82,15 +90,91 @@ priv fn feed_stdin(mut p: pty.Pty) -> bool needs { pty.PtySys, std.os.Libc } {
     }
 }
 
-/// Runs the spawned shell until the hold expires, the window is closed, or the
-/// shell exits. Always closes the PTY and reaps the child, then closes the
-/// window. Never returns with a live child.
-priv fn run_session(move p: pty.Pty, handle: u64, hold_ms: u64) -> u8
+/// Drain the window's queued X11 input events and encode them for the PTY.
+/// At most 64 events per pump so a paste storm cannot starve shell output.
+priv fn route_input(mut p: pty.Pty, view: View, handle: u64) -> bool
     needs { native.X11, pty.PtySys, std.os.Libc } {
-    let deadline: u64 = std.perf.now_ns() + hold_ms * 1_000_000u64
+    let n: u64 = 0u64
+    while n < 64u64 {
+        let kind: i32 = native.X11.input_next(handle)
+        if kind == 0i32 {
+            break
+        }
+        let encoded: std.bytes.Bytes = event_bytes(
+            view.term,
+            kind.to_u32(),
+            native.X11.input_keysym(handle),
+            native.X11.input_mods(handle),
+            native.X11.input_button(handle),
+            native.X11.input_x(handle),
+            native.X11.input_y(handle),
+            native.X11.input_state(handle),
+            view.surface.cell_w,
+            view.surface.cell_h,
+        )
+        if !write_pty(mut p, encoded) {
+            return false
+        }
+        n += 1u64
+    }
+    true
+}
+
+/// Write every VT protocol reply (CPR, DA, DECRQM, color scheme) to the PTY.
+priv fn route_replies(mut p: pty.Pty, mut view: View) -> bool
+    needs { pty.PtySys, std.os.Libc } {
+    let events: std.Vec<vt.Event> = std.Vec.new<vt.Event>()
+    view.term.drain_events(mut events)
+    let i: u64 = 0u64
+    while i < events.len() {
+        match events[i] {
+            .Reply(bytes) => if !write_pty(mut p, bytes) { return false },
+            _ => {},
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Resize the PTY and the VT grid from the measured cell metrics.
+priv fn resize_session(mut p: pty.Pty, mut view: View, width: u32, height: u32) -> bool
+    needs { native.Renderer, pty.PtySys, std.os.Libc } {
+    view.resize(width, height)
+    let size: pty.WinSize = pty.WinSize.new(
+        view.surface.rows.to_u16(),
+        view.surface.cols.to_u16(),
+    )
+    try {
+        p.resize(size)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Runs the spawned shell until the hold expires, the window is closed, or the
+/// shell exits. Always closes the PTY and reaps the child, then frees the
+/// renderer surface and closes the window. Never returns with a live child.
+priv fn run_session(move p: pty.Pty, surface: Surface, hold_ms: u64,
+                    paste_text: str, paste_ms: u64) -> u8
+    needs { native.X11, native.Renderer, pty.PtySys, std.os.Libc } {
+    let handle: u64 = surface.window
+    let _ = native.X11.set_autopaint(handle, 0i32)
+    let view: View = View.create(surface)
+    let (start_rows, painted) = view.render(true)
+    let _ = start_rows
+    if !painted {
+        let failed: pty.ExitStatus = pty.Pty.close(move p)
+        let _ = failed
+        let _ = native.X11.set_autopaint(handle, 1i32)
+        return SESSION_IO_FAILED
+    }
+    let started: u64 = std.perf.now_ns()
+    let deadline: u64 = started + hold_ms * 1_000_000u64
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     let outcome: u8 = SESSION_OK
     let running: bool = true
+    let pasted: bool = paste_text.len == 0u64 || paste_ms == 0u64
     while running && std.perf.now_ns() < deadline {
         let held: i32 = native.X11.hold(handle, 10u32)
         if held == 3i32 {
@@ -100,11 +184,41 @@ priv fn run_session(move p: pty.Pty, handle: u64, hold_ms: u64) -> u8
             outcome = SESSION_IO_FAILED
             break
         }
+        let repaint: bool = native.X11.damage(handle) > 0u32
+        let geometry: u64 = native.X11.geometry(handle)
+        let width: u32 = (geometry >> 32u64).to_u32()
+        let height: u32 = (geometry & 0xFFFF_FFFFu64).to_u32()
+        if width != view.surface.width || height != view.surface.height {
+            if !resize_session(mut p, mut view, width, height) {
+                outcome = SESSION_IO_FAILED
+                break
+            }
+        }
+        if !route_input(mut p, view, handle) {
+            outcome = SESSION_IO_FAILED
+            break
+        }
+        if !pasted && std.perf.now_ns() - started >= paste_ms * 1_000_000u64 {
+            let pasted_bytes: std.bytes.Bytes = view.term.encode_paste(paste_text)
+            if !write_pty(mut p, pasted_bytes) {
+                outcome = SESSION_IO_FAILED
+                break
+            }
+            pasted = true
+        }
         let reads: u64 = 0u64
         while reads < 16u64 {
             rx.clear()
             match read_session(mut p, mut rx) {
-                .Bytes(_) => reads += 1u64,
+                .Bytes(_) => {
+                    view.feed(rx)
+                    if !route_replies(mut p, mut view) {
+                        outcome = SESSION_IO_FAILED
+                        running = false
+                        break
+                    }
+                    reads += 1u64
+                },
                 .TimedOut => break,
                 .Eof => {
                     running = false
@@ -121,10 +235,20 @@ priv fn run_session(move p: pty.Pty, handle: u64, hold_ms: u64) -> u8
             outcome = SESSION_IO_FAILED
             break
         }
+        if running {
+            let (drawn, painted_frame) = view.render(repaint)
+            let _ = drawn
+            if !painted_frame {
+                outcome = SESSION_IO_FAILED
+                break
+            }
+        }
     }
     let status: pty.ExitStatus = pty.Pty.close(move p)
+    let surface_closed: i32 = native.Renderer.close(view.surface.render)
+    let _ = native.X11.set_autopaint(handle, 1i32)
     let closed: i32 = native.X11.close(handle)
-    if closed != 0i32 {
+    if surface_closed != 0i32 || closed != 0i32 {
         return SESSION_CLOSE_FAILED
     }
     if outcome != SESSION_OK {
@@ -136,29 +260,51 @@ priv fn run_session(move p: pty.Pty, handle: u64, hold_ms: u64) -> u8
     SESSION_OK
 }
 
-/// Demo entry: open the window, spawn the requested shell behind a PTY sized to
-/// the window, and run until `hold_ms` expires or the shell exits.
-pub fn session_demo(hold_ms: u64, program: str) -> u8
-    needs { native.X11, pty.PtySys, std.os.Libc } {
-    let spec = default_session_spec()
-    let shell: str = if program.len == 0u64 { spec.program } else { program }
-    let window_spec = default_spec()
-    let handle: u64 = native.X11.create(
-        window_spec.width,
-        window_spec.height,
-        alpha_byte(window_spec.alpha_percent),
+/// Demo entry: open the window and Xft surface, spawn the requested shell behind
+/// a PTY sized to the measured grid, and run until `hold_ms` expires or the
+/// shell exits.
+pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
+    needs { native.X11, native.Renderer, pty.PtySys, std.os.Libc } {
+    let spec = default_spec()
+    let shell: str = if options.program.len == 0u64 { "fish" } else { options.program }
+    let window: u64 = native.X11.create(
+        spec.width,
+        spec.height,
+        alpha_byte(spec.alpha_percent),
     )
-    if handle == 0u64 {
+    if window == 0u64 {
         return SESSION_WINDOW_FAILED
     }
-    if native.X11.wait_mapped(handle, 2000u32) != 0i32 {
-        let _ = native.X11.close(handle)
+    if native.X11.wait_mapped(window, 2000u32) != 0i32 {
+        let _ = native.X11.close(window)
         return SESSION_WINDOW_FAILED
     }
-    let geometry: u64 = native.X11.geometry(handle)
+    let render: u64 = native.Renderer.open(native.X11.window(window))
+    if render == 0u64 {
+        let _ = native.X11.close(window)
+        return SESSION_RENDER_FAILED
+    }
+    let geometry: u64 = native.X11.geometry(window)
     let width: u32 = (geometry >> 32u64).to_u32()
     let height: u32 = (geometry & 0xFFFF_FFFFu64).to_u32()
-    let (cols, rows) = grid_for(width, height)
+    let metrics: u64 = native.Renderer.metrics(render)
+    let cell_w: u32 = (metrics >> 32u64).to_u32()
+    let cell_h: u32 = (metrics & 0xFFFF_FFFFu64).to_u32()
+    let ascent: u32 = native.Renderer.ascent(render)
+    let (cols, rows) = grid_for_metrics(width, height, cell_w, cell_h)
+    let alpha: u8 = native.X11.alpha(window).to_u8()
+    let surface: Surface = Surface {
+        window,
+        render,
+        width,
+        height,
+        cell_w,
+        cell_h,
+        ascent,
+        cols: cols.to_u64(),
+        rows: rows.to_u64(),
+        bg_argb: argb(alpha, SURFACE_BG_R, SURFACE_BG_G, SURFACE_BG_B),
+    }
     let spawned: pty.Pty = try {
         pty.Pty.spawn(
             shell,
@@ -169,9 +315,10 @@ pub fn session_demo(hold_ms: u64, program: str) -> u8
         )?
     } catch {
         std.sys.IoError { .. } => {
-            let _ = native.X11.close(handle)
+            let _ = native.Renderer.close(render)
+            let _ = native.X11.close(window)
             return SESSION_SPAWN_FAILED
         },
     }
-    run_session(move spawned, handle, hold_ms)
+    run_session(move spawned, surface, hold_ms, options.paste_text, options.paste_ms)
 }
