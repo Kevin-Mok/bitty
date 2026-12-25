@@ -168,6 +168,7 @@ pub enum HostAction {
     ExtendSelection,
     FinishSelection,
     Copy,
+    TmuxCopy,
     PastePrimary,
     PasteClipboard,
     NewTab,
@@ -256,6 +257,40 @@ pub fn host_action(kind: u32, keysym: u32, mods_bits: u32, button: u32,
         },
         INPUT_MOTION => if mouse_tracking { .Send } else { .ExtendSelection },
         _ => .Send,
+    }
+}
+
+/// Who owns the focused terminal: Bitty's tiling or the tmux client.
+@derive(Copy, Eq)
+pub enum KeyOwner {
+    Pty,
+    Tmux,
+}
+
+/// Tmux owns the foreground: forward the keys and mouse events its own bindings
+/// need instead of acting on Bitty's tiling, but keep the desktop Kitty scroll,
+/// end and paste binds. Ctrl+Shift+C becomes tmux's dedicated `ESC[99~` User0
+/// sequence so released copy-mode highlights still copy. The two translated
+/// alternatives arrive here already rewritten by `tmux_alternative`.
+pub fn host_action_tmux(kind: u32, keysym: u32, mods_bits: u32, button: u32,
+                        mouse_tracking: bool, owner: KeyOwner) -> HostAction {
+    if owner is KeyOwner.Pty {
+        return host_action(kind, keysym, mods_bits, button, mouse_tracking)
+    }
+    let ctrl: bool = (mods_bits & MOD_CTRL) != 0u32
+    let shift: bool = (mods_bits & MOD_SHIFT) != 0u32
+    match kind {
+        INPUT_KEY => {
+            if ctrl && shift && (keysym == 0x0063u32 || keysym == 0x0043u32) {
+                return .TmuxCopy
+            }
+            if tab_shortcut(kind, keysym, mods_bits) != TabAction.None {
+                return .Send
+            }
+            host_action(kind, keysym, mods_bits, button, mouse_tracking)
+        },
+        INPUT_BUTTON | INPUT_RELEASE | INPUT_MOTION => .Send,
+        _ => host_action(kind, keysym, mods_bits, button, mouse_tracking),
     }
 }
 

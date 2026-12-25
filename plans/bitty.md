@@ -227,7 +227,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] appearance
 - [x] history
 - [x] fibonacci
-- [ ] tmux
+- [x] tmux
 - [ ] graphics
 - [ ] banger
 - [ ] profiles
@@ -528,9 +528,44 @@ Accepted risks:
 - Directional focus is centre-alignment based, not rectangle-edge based, so a very uneven tiling can prefer a diagonally adjacent tile over an edge-adjacent narrow one.
 - Automated checks still read Xvfb pre-composite pixels at 96 dpi; real i3 focus, picom blending, multi-monitor placement and wallpaper-through-transparency remain manual owner checks.
 
+### Tmux card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19, tmux 3.4 and a private `xvfb-run -a` display. The owner's desktop was never targeted; every key, wheel and detach input was an `XSendEvent` to Bitty's own window, and the tmux client ran on a private `-L` socket with `TMUX`, `TMUX_PANE` and a private `HOME` (`~/.tmux/plugins/tpm/tpm` stubbed to `exit 0` so the owner config loads without third-party plugins). Bindings under test come from the owner's real `~/.tmux.conf`; only two test-side entries were rebound (`User0` to a proof file, prefix `z` to a proof file).
+
+- RED (unit): `env -u DISPLAY blood test` exited 2 with `refused=1` and `unbound_name` for `command_is_tmux`, `host_action_tmux`, `tmux_alternative`, `copy_sequence` and `tpgid_from_stat` before `app/tmux.blood` existed.
+- RED (acceptance): `xvfb-run -a env BITTY_BENCH_PRIVATE_X=1 tests/tmux.sh --plain` exited 3 against the pre-card binary with `[fail] tmux windows after Alt+W count is 1, want 2`.
+- Checks: `env -u DISPLAY blood test` exited 0 with `picked=75 passed=75 failed=0 refused=0`; `blood check` exited 0 (`ok: check`); `blood lint` exited 0 with `0 lint findings`; `scripts/vendor --check` exited 0; build and smoke: `env -u DISPLAY scripts/build --check --json` exited 0 with `"ok":true`, silent stdout/stderr and exit 0.
+- Acceptance: `xvfb-run -a env BITTY_BENCH_PRIVATE_X=1 tests/tmux.sh --plain` exited 0 on two consecutive runs; the JSON run recorded:
+  * Alt+W created a second tmux window (the owner config's `new-window` binding, not a Bitty tab), and Alt+N/Alt+P moved between windows.
+  * Alt+A and Ctrl+Shift+R both renamed a window through tmux (`renamed`, `renamed-alt`); Ctrl+Shift+R was translated to tmux's Alt+A by Bitty.
+  * Ctrl+Left/Right kept the config's `swap-window; previous/next-window` sequence.
+  * M-h/M-l/M-j/M-k and the translated Alt+Right reached tmux's root table (proof files), and Alt+Enter split to three panes.
+  * Ctrl+A entered the config's no-prefix copy-mode selection and Escape returned to live; Ctrl+Shift+C delivered the custom `ESC[99~` User0 sequence; Ctrl+Space reached the prefix table.
+  * Alt+wheel, Shift+wheel and ordinary wheel each entered tmux copy-mode; Alt+Q removed a pane.
+  * Ctrl+Space then `d` detached; Bitty exited 0, the tmux client child was reaped, the window unmapped and the private server killed with no matching process left.
+- Non-vacuity: a scratch tree `/tmp/opencode/bitty-tmux-mut` with `foreground_is_tmux` forced to `false` built cleanly and failed the acceptance run with `[fail] [alt_w] tmux windows after Alt+W count is 1, want 2`, exit 3.
+- Regressions: `tests/window_check.py`, `tests/render_check.py`, `tests/session_check.py`, `tests/input_check.py`, `tests/history_check.py`, `tests/appearance_check.py` and `tests/fibonacci_check.py` each exited 0; `scripts/bench --xvfb --self-check` exited 0 with `13 passed`.
+
+Implementation notes and deviations:
+
+- `app/tmux.blood` owns foreground detection and translation: it reads the focused PTY child's `/proc/<pid>/stat` `tpgid`, then `/proc/<group>/cmdline`, and matches the same argv0 basename/`:` rule as the desktop Kitty adapter. `command_is_tmux`, `tpgid_from_stat`, `argv0_from_cmdline`, `tmux_alternative`, `tmux_key_sequence` and `copy_sequence` are pure and unit-tested; `foreground_is_tmux` is the only `/proc` reader.
+- When tmux owns the foreground, `host_action_tmux` (new `KeyOwner` enum) forwards Alt+W/P/N/H/J/K/L/A/Q, Ctrl+Left/Right and the translated alternatives instead of acting on Bitty's tiling, sends `ESC[99~` for Ctrl+Shift+C, and forwards every mouse button/motion so tmux keeps its mouse and wheel bindings. Shift+PageUp/Down, Ctrl+Shift+End and Ctrl+Shift+V stay Bitty host actions, matching the desktop Kitty maps.
+- Alt combinations are encoded as xterm extended keys `CSI 27;mod;code~`; tmux 3.4 enables `formatOtherKeys` (`?7727h`) once this terminal answers its device queries, and a bare `ESC` + key is then read as two keys rather than Meta. Ctrl+Space, Ctrl+A, Ctrl+Left/Right and Alt+Enter keep their legacy encodings.
+- `app/session.blood` detects ownership before each event, translates the two alternatives, passes the effective key/mods to the encoder and handles the new `TmuxCopy` action; `std.sys.Fs`/`std.sys.SystemFs` were added to the session needs and `main` provide layer.
+- Declared additions beyond the card's four owned paths: `app/main.blood` (filesystem capability), `tests/tmux_check.py` (acceptance engine) and `tests/tmux_attach.sh` (private tmux client launcher). `tests/tmux.sh` is the plan's named entry point and delegates to the engine.
+
+Accepted risks:
+
+- Foreground detection reads two `/proc` files per input event while it runs; that cost belongs to the `optimize` loop. It is Linux-specific and only recognizes a tmux client by argv0 basename.
+- tmux's `assume-paste-time` (500 ms default) treats a focus report followed by another key as a paste and forwards the key to the pane instead of its bindings. The acceptance server disables it for the private session, because Xvfb delivers a focus transition with the first synthetic key; a real user pressing the first shortcut within 500 ms of focusing Bitty can still hit this tmux heuristic, the same as any terminal that reports focus.
+- The owner config's M-h/M-l/M-j/M-k navigator bindings run an external `ps | grep` and are asserted at the input layer with test-side root bindings, not through their `if-shell` branch. Alt+Enter, Alt+W/P/N/A/Q and Ctrl+Left/Right use the owner's real bindings.
+- Only the root-table copy sequence is asserted; the config's copy-mode `User0` copy bindings are untouched but not exercised end to end. Copy-mode supports the owner's selection workflow through Ctrl+A, Ctrl+Shift+C and plain wheel.
+- tmux 3.4 is the only multiplexer/version exercised; Zellij, screen and nested tmux are out of scope. The detach leaves the private tmux session on its server, so the harness kills that server and verifies no matching process remains.
+- Automated checks read Xvfb pre-composite pixels only; real i3 focus behavior, picom blending and desktop tmux interaction remain manual owner checks.
+
 ### Review notes
 
-Next, implement the `tmux` card: forward the existing tmux bindings when tmux owns the foreground and translate `Ctrl+Shift+R` / `Alt+Right` to its alternatives while preserving `Ctrl+Space`, `Ctrl+A`, `Alt+Enter`, modified-wheel scrolling and the custom `Ctrl+Shift+C` sequence `ESC[99~`. The Fibonacci host shortcuts now intercept `Alt+W/P/N/H/J/K/L/A/Q`, `Ctrl+Left/Right` and `Ctrl+Shift+R` before the PTY, so tmux tests must prove which owner wins. Keep the history card's per-pane scrollback, selection, clipboard and scrollbar intact and re-check orphan cleanup when panes close or the window exits.
+Next, implement the `graphics` card: transmit and display the Banger PNG fixtures through the Kitty graphics protocol, keep the bounded decoder, then hand the `BITTY_GRAPHICS=1` recognition to the separate `ranger-blood` checkout. Keep the tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 

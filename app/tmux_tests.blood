@@ -1,0 +1,120 @@
+/// Tmux card regression: foreground detection, shortcut translation and the
+/// host-vs-tmux routing decisions stay pure without X11 or a real tmux server.
+namespace bitty
+
+test "tmux command detection matches Kitty's argv0 basename rule" {
+    assert command_is_tmux("/usr/bin/tmux")
+    assert command_is_tmux("tmux")
+    assert command_is_tmux("tmux: server")
+    assert command_is_tmux("/usr/local/bin/tmux: client")
+    assert !command_is_tmux("/usr/bin/fish")
+    assert !command_is_tmux("/opt/tmux-not")
+    assert !command_is_tmux("")
+}
+
+test "/proc stat tpgid parser reads the foreground process group" {
+    match tpgid_from_stat("4242 (tmux: server) S 4000 4242 4242 34816 4242 4194304 0 0") {
+        .Some(pid) => assert pid == 4242u32,
+        .None => assert false,
+    }
+    match tpgid_from_stat("123 (a (b) c) S 1 2 3 4 5 6") {
+        .Some(pid) => assert pid == 5u32,
+        .None => assert false,
+    }
+    match tpgid_from_stat("123 (fish) S 1 2") {
+        .None => {},
+        .Some(_) => assert false,
+    }
+    match tpgid_from_stat("") {
+        .None => {},
+        .Some(_) => assert false,
+    }
+}
+
+test "/proc cmdline argv0 stops at the first NUL" {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_str("/usr/bin/tmux")
+    raw.push_byte(0u8)
+    raw.push_str("-L")
+    raw.push_byte(0u8)
+    assert argv0_from_cmdline(raw) == "/usr/bin/tmux"
+    assert command_is_tmux(argv0_from_cmdline(raw))
+}
+
+test "tmux alternatives translate to the existing tmux bindings" {
+    let (key, mods) = tmux_alternative(INPUT_KEY, 0x0072u32, MOD_CTRL | MOD_SHIFT)
+    assert key == 0x0061u32
+    assert mods == MOD_ALT
+    let (right_key, right_mods) = tmux_alternative(INPUT_KEY, 0xFF53u32, MOD_ALT)
+    assert right_key == 0x006Cu32
+    assert right_mods == MOD_ALT
+    let (plain_key, plain_mods) = tmux_alternative(INPUT_KEY, 0x0074u32, 0u32)
+    assert plain_key == 0x0074u32
+    assert plain_mods == 0u32
+    let (ctrl_key, ctrl_mods) = tmux_alternative(INPUT_KEY, 0x0043u32, MOD_CTRL | MOD_SHIFT)
+    assert ctrl_key == 0x0043u32
+    assert ctrl_mods == MOD_CTRL | MOD_SHIFT
+}
+
+test "tmux foreground forwards host shortcuts instead of acting on them" {
+    assert host_action_tmux(INPUT_KEY, 0x0077u32, MOD_ALT, 0u32, false, KeyOwner.Pty)
+        is HostAction.NewTab
+    assert host_action_tmux(INPUT_KEY, 0x0077u32, MOD_ALT, 0u32, false, KeyOwner.Tmux)
+        is HostAction.Send
+    assert host_action_tmux(INPUT_KEY, 0x0071u32, MOD_ALT, 0u32, false, KeyOwner.Tmux)
+        is HostAction.Send
+    assert host_action_tmux(INPUT_KEY, 0xFF51u32, MOD_CTRL, 0u32, false, KeyOwner.Tmux)
+        is HostAction.Send
+    assert host_action_tmux(INPUT_KEY, 0x0061u32, MOD_ALT, 0u32, false, KeyOwner.Tmux)
+        is HostAction.Send
+    assert host_action_tmux(INPUT_KEY, 0x006Cu32, MOD_ALT, 0u32, false, KeyOwner.Tmux)
+        is HostAction.Send
+}
+
+test "custom copy sequence wins over native copy while tmux owns the foreground" {
+    assert host_action_tmux(INPUT_KEY, 0x0063u32, MOD_CTRL | MOD_SHIFT, 0u32, false, KeyOwner.Pty)
+        is HostAction.Copy
+    assert host_action_tmux(INPUT_KEY, 0x0063u32, MOD_CTRL | MOD_SHIFT, 0u32, false, KeyOwner.Tmux)
+        is HostAction.TmuxCopy
+    assert host_action_tmux(INPUT_KEY, 0x0043u32, MOD_CTRL | MOD_SHIFT, 0u32, false, KeyOwner.Tmux)
+        is HostAction.TmuxCopy
+    assert (copy_sequence().to_str() ?? "") == "\x1b[99~"
+}
+
+test "Alt keys use tmux's xterm extended-key encoding" {
+    assert (tmux_key_sequence(0x0077u32, MOD_ALT).to_str() ?? "") == "\x1b[27;3;119~"
+    assert (tmux_key_sequence(0xFF0Du32, MOD_ALT).to_str() ?? "") == "\x1b[27;3;13~"
+    assert (tmux_key_sequence(0x0061u32, MOD_ALT | MOD_SHIFT).to_str() ?? "") == "\x1b[27;4;97~"
+    assert tmux_key_sequence(0x0077u32, 0u32).len() == 0u64
+    assert tmux_key_sequence(0x0063u32, MOD_CTRL | MOD_SHIFT).len() == 0u64
+}
+
+test "tmux keeps Kitty scroll and paste binds and forwards modified wheels" {
+    assert host_action_tmux(INPUT_KEY, 0xFF55u32, MOD_SHIFT, 0u32, false, KeyOwner.Tmux)
+        is HostAction.Scroll(vt.ScrollTarget.PageUp)
+    assert host_action_tmux(INPUT_KEY, 0xFF57u32, MOD_CTRL | MOD_SHIFT, 0u32, false, KeyOwner.Tmux)
+        is HostAction.Scroll(vt.ScrollTarget.Bottom)
+    assert host_action_tmux(INPUT_KEY, 0x0076u32, MOD_CTRL | MOD_SHIFT, 0u32, false, KeyOwner.Tmux)
+        is HostAction.PasteClipboard
+    assert host_action_tmux(INPUT_BUTTON, 0u32, MOD_SHIFT, 4u32, true, KeyOwner.Tmux)
+        is HostAction.Send
+    assert host_action_tmux(INPUT_BUTTON, 0u32, MOD_ALT, 4u32, true, KeyOwner.Tmux)
+        is HostAction.Send
+    assert host_action_tmux(INPUT_BUTTON, 0u32, MOD_SHIFT, 4u32, true, KeyOwner.Pty)
+        is HostAction.Scroll(vt.ScrollTarget.Delta(3i64))
+    assert host_action_tmux(INPUT_BUTTON, 0u32, 0u32, 1u32, false, KeyOwner.Tmux)
+        is HostAction.Send
+    assert host_action_tmux(INPUT_RELEASE, 0u32, 0u32, 1u32, false, KeyOwner.Tmux)
+        is HostAction.Send
+}
+
+test "tmux pass-through keys stay untouched" {
+    assert host_action_tmux(INPUT_KEY, 0x0020u32, MOD_CTRL, 0u32, false, KeyOwner.Tmux)
+        is HostAction.Send
+    assert host_action_tmux(INPUT_KEY, 0xFF0Du32, MOD_ALT, 0u32, false, KeyOwner.Tmux)
+        is HostAction.Send
+    assert host_action_tmux(INPUT_KEY, 0x0061u32, MOD_CTRL, 0u32, false, KeyOwner.Tmux)
+        is HostAction.Send
+    assert host_action_tmux(INPUT_FOCUS, 0u32, 0u32, 0u32, false, KeyOwner.Tmux)
+        is HostAction.Send
+}

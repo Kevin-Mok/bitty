@@ -1,0 +1,191 @@
+/// Tmux card: keep the desktop tmux workflows working inside Bitty.
+///
+/// Bitty's Fibonacci host shortcuts would otherwise swallow the keys tmux
+/// already binds (Alt+W/P/N/H/J/K/L/A/Q, Ctrl+Left/Right). When the focused
+/// PTY's foreground process group is the tmux client, those keys are forwarded
+/// instead, the two desktop-only alternatives (Ctrl+Shift+R, Alt+Right) are
+/// translated onto the real tmux bindings (Alt+A, Alt+L), and Ctrl+Shift+C
+/// sends tmux's dedicated User0 sequence `ESC[99~`. Detection reads the PTY
+/// child's `/proc` stat `tpgid`, so no new native dependency is needed.
+namespace bitty
+
+/// Translate the plan's rename alternative onto tmux's `Alt+A` binding.
+pub const TMUX_RENAME_KEY: u32 = 0x0061u32
+/// Translate the plan's focus-right alternative onto tmux's `Alt+L` binding.
+pub const TMUX_FOCUS_RIGHT_KEY: u32 = 0x006Cu32
+/// The custom copy sequence tmux binds as `User0` (`set -s user-keys[0]`).
+priv const TMUX_COPY_SEQUENCE: str = "\x1b[99~"
+
+/// Bytes of tmux's dedicated copy sequence; the session writes them to the PTY.
+pub fn copy_sequence() -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(TMUX_COPY_SEQUENCE)
+    out
+}
+
+/// True when an argv[0] names the tmux client, matching the desktop Kitty
+/// adapter: basename, then the segment before `:` (`tmux: server` included).
+pub fn command_is_tmux(argv0: str) -> bool {
+    let start: u64 = 0u64
+    let end: u64 = argv0.len
+    let i: u64 = 0u64
+    while i < argv0.len {
+        if argv0.byte(i) == '/' {
+            start = i + 1u64
+        } else if argv0.byte(i) == ':' {
+            if i >= start {
+                end = i
+            }
+            break
+        }
+        i += 1u64
+    }
+    if end <= start {
+        return false
+    }
+    argv0[start..end] == "tmux"
+}
+
+/// Read the terminal foreground process group from a `/proc/<pid>/stat` line.
+/// Fields after the command are `state ppid pgrp session tty_nr tpgid`, so
+/// `tpgid` is token index 5 after the last `)` (command names may contain them).
+pub fn tpgid_from_stat(stat: str) -> Option<u32> {
+    let close: u64 = stat.len
+    let i: u64 = 0u64
+    while i < stat.len {
+        if stat.byte(i) == ')' {
+            close = i
+        }
+        i += 1u64
+    }
+    if close >= stat.len {
+        return .None
+    }
+    let field: u64 = 0u64
+    let at: u64 = close + 1u64
+    while at < stat.len {
+        while at < stat.len && stat.byte(at) == ' ' {
+            at += 1u64
+        }
+        if at >= stat.len {
+            return .None
+        }
+        let start: u64 = at
+        while at < stat.len && stat.byte(at) != ' ' {
+            at += 1u64
+        }
+        if field == 5u64 {
+            let raw: str = stat[start..at]
+            let value: u64 = std.num.parse_u64(raw) ?? 0u64
+            if value == 0u64 {
+                return .None
+            }
+            return .Some(value.to_u32())
+        }
+        field += 1u64
+    }
+    .None
+}
+
+/// First NUL-delimited argv[0] from a `/proc/<pid>/cmdline` file.
+pub fn argv0_from_cmdline(cmdline: std.bytes.Bytes) -> str {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < cmdline.len() && cmdline.view_of()[i] != 0u8 {
+        raw.push_byte(cmdline.view_of()[i])
+        i += 1u64
+    }
+    raw.to_str() ?? ""
+}
+
+/// Read one `/proc` file as bytes, empty when it is gone or unreadable.
+priv fn read_proc_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_regular_bounded(path, 4096u64)?
+    } catch {
+        std.sys.IoError { .. } => std.bytes.Bytes.new(),
+    }
+}
+
+/// Read one `/proc` text file, returning "" when it is gone or unreadable.
+priv fn read_proc_text(path: str) -> str needs { std.sys.Fs } {
+    read_proc_bytes(path).to_str() ?? ""
+}
+
+/// True when the pane PTY's foreground process group is the tmux client.
+pub fn foreground_is_tmux(p: pty.Pty) -> bool needs { pty.PtySys, std.sys.Fs } {
+    let pid: u32 = pty.ProcessId.raw(pty.Pty.process_id(p))
+    if pid == 0u32 {
+        return false
+    }
+    let stat_path: str = "/proc/${pid}/stat"
+    let stat: str = read_proc_text(stat_path)
+    if stat.len == 0u64 {
+        return false
+    }
+    let group: u32 = match tpgid_from_stat(stat) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if group == 0u32 {
+        return false
+    }
+    let cmdline_path: str = "/proc/${group}/cmdline"
+    let cmdline: std.bytes.Bytes = read_proc_bytes(cmdline_path)
+    let argv0: str = argv0_from_cmdline(cmdline)
+    if argv0.len == 0u64 {
+        return false
+    }
+    command_is_tmux(argv0)
+}
+
+/// Xterm extended-key encoding for Alt combinations: `CSI 27 ; mod ; code ~`.
+/// tmux 3.4 enables xterm `formatOtherKeys` (`?7727h`) once it sees this
+/// terminal's device answers, so a bare `ESC` + key is read as two keys while
+/// the extended form is decoded as Meta. Returns empty bytes for keys that keep
+/// their legacy encoding (no Alt, or an unmapped special key).
+pub fn tmux_key_sequence(keysym: u32, mods: u32) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if (mods & MOD_ALT) == 0u32 {
+        return out
+    }
+    let code: u32 = match keysym {
+        0xFF0Du32 => 13u32,
+        0xFF08u32 => 8u32,
+        0xFF09u32 => 9u32,
+        0xFF1Bu32 => 27u32,
+        _ => if keysym >= 0x20u32 && keysym <= 0x7Eu32 { keysym } else { 0u32 },
+    }
+    if code == 0u32 {
+        return out
+    }
+    let bits: u32 = (if (mods & MOD_SHIFT) != 0u32 { 1u32 } else { 0u32 })
+        | (if (mods & MOD_ALT) != 0u32 { 2u32 } else { 0u32 })
+        | (if (mods & MOD_CTRL) != 0u32 { 4u32 } else { 0u32 })
+        | (if (mods & MOD_SUPER) != 0u32 { 8u32 } else { 0u32 })
+    out.push_str("\x1b[27;")
+    out.push_u64((bits + 1u32).to_u64())
+    out.push_str(";")
+    out.push_u64(code.to_u64())
+    out.push_str("~")
+    out
+}
+
+/// Rewrite the two desktop-only alternatives onto existing tmux bindings.
+/// Everything else passes through unchanged, including Ctrl+Shift+C, which
+/// `host_action_tmux` turns into the dedicated copy sequence.
+pub fn tmux_alternative(kind: u32, keysym: u32, mods: u32) -> (u32, u32) {
+    if kind != INPUT_KEY {
+        return (keysym, mods)
+    }
+    let ctrl: bool = (mods & MOD_CTRL) != 0u32
+    let shift: bool = (mods & MOD_SHIFT) != 0u32
+    let alt: bool = (mods & MOD_ALT) != 0u32
+    if ctrl && shift && (keysym == 0x0072u32 || keysym == 0x0052u32) {
+        return (TMUX_RENAME_KEY, MOD_ALT)
+    }
+    if alt && keysym == 0xFF53u32 {
+        return (TMUX_FOCUS_RIGHT_KEY, MOD_ALT)
+    }
+    (keysym, mods)
+}

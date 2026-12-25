@@ -379,7 +379,8 @@ priv fn pane_local(ws: Workspace, x: i32, y: i32) -> (i32, i32) {
 /// plain PTY bytes. Returns -1 on PTY failure, 1 when the host changed.
 /// The history state is copied out before the view is borrowed, then written
 /// back, because both live inside the same pane.
-priv fn apply_focused(mut ws: Workspace, ev: InputEvent, action: HostAction) -> i32
+priv fn apply_focused(mut ws: Workspace, ev: InputEvent, action: HostAction,
+                      tmux_foreground: bool) -> i32
     needs { native.X11, native.Clipboard, pty.PtySys, std.os.Libc } {
     let pi: u64 = match focused_pane(ws) {
         .Some(pi) => pi,
@@ -425,18 +426,38 @@ priv fn apply_focused(mut ws: Workspace, ev: InputEvent, action: HostAction) -> 
     }
     match action {
         .Send => {
-            let encoded: std.bytes.Bytes = event_bytes(
-                ws.panes[pi].view.term,
-                ev.kind,
-                ev.keysym,
-                ev.mods,
-                ev.button,
-                x,
-                y,
-                ev.state,
-                ws.panes[pi].view.surface.cell_w,
-                ws.panes[pi].view.surface.cell_h,
-            )
+            let encoded: std.bytes.Bytes = if tmux_foreground && ev.kind == INPUT_KEY {
+                let extended: std.bytes.Bytes = tmux_key_sequence(ev.keysym, ev.mods)
+                if extended.len() > 0u64 {
+                    extended
+                } else {
+                    event_bytes(
+                        ws.panes[pi].view.term,
+                        ev.kind,
+                        ev.keysym,
+                        ev.mods,
+                        ev.button,
+                        x,
+                        y,
+                        ev.state,
+                        ws.panes[pi].view.surface.cell_w,
+                        ws.panes[pi].view.surface.cell_h,
+                    )
+                }
+            } else {
+                event_bytes(
+                    ws.panes[pi].view.term,
+                    ev.kind,
+                    ev.keysym,
+                    ev.mods,
+                    ev.button,
+                    x,
+                    y,
+                    ev.state,
+                    ws.panes[pi].view.surface.cell_w,
+                    ws.panes[pi].view.surface.cell_h,
+                )
+            }
             if !write_pty(mut ws.panes[pi].pty, encoded) {
                 return -1i32
             }
@@ -471,6 +492,11 @@ priv fn apply_focused(mut ws: Workspace, ev: InputEvent, action: HostAction) -> 
             1i32
         },
         .Copy => if h.copy_key(mut ws.panes[pi].view.term) { 1i32 } else { 0i32 },
+        .TmuxCopy => if !write_pty(mut ws.panes[pi].pty, copy_sequence()) {
+            -1i32
+        } else {
+            0i32
+        },
         .PastePrimary => {
             let text: str = h.paste(CLIP_PRIMARY)
             let pasted: std.bytes.Bytes = ws.panes[pi].view.term.encode_paste(text)
@@ -493,9 +519,10 @@ priv fn apply_focused(mut ws: Workspace, ev: InputEvent, action: HostAction) -> 
 
 /// Apply one queued event: rename input wins while the prompt is open, then
 /// tab shortcuts, then the focused pane's host action or PTY bytes. Clicks
-/// inside another tile focus it first.
+/// inside another tile focus it first. When the focused PTY's foreground is
+/// tmux, its bindings win and Bitty's alternatives are translated first.
 priv fn apply_event(mut ws: Workspace, ev: InputEvent) -> i32
-    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc } {
+    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs } {
     if ws.renaming {
         if ev.kind != INPUT_KEY {
             return 0i32
@@ -533,11 +560,29 @@ priv fn apply_event(mut ws: Workspace, ev: InputEvent) -> i32
             .None => {},
         }
     }
-    let action: HostAction = host_action(
-        ev.kind,
-        ev.keysym,
-        ev.mods,
-        ev.button,
+    let tmux_fg: bool = match focused_pane(ws) {
+        .Some(pi) => foreground_is_tmux(ws.panes[pi].pty),
+        .None => false,
+    }
+    let forwarded: InputEvent = if tmux_fg && ev.kind == INPUT_KEY {
+        let (key, mods) = tmux_alternative(ev.kind, ev.keysym, ev.mods)
+        InputEvent {
+            kind: ev.kind,
+            keysym: key,
+            mods,
+            button: ev.button,
+            x: ev.x,
+            y: ev.y,
+            state: ev.state,
+        }
+    } else {
+        ev
+    }
+    let action: HostAction = host_action_tmux(
+        forwarded.kind,
+        forwarded.keysym,
+        forwarded.mods,
+        forwarded.button,
         match focused_pane(ws) {
             .Some(pi) => match ws.panes[pi].view.term.modes().mouse_tracking {
                 .None => false,
@@ -545,6 +590,7 @@ priv fn apply_event(mut ws: Workspace, ev: InputEvent) -> i32
             },
             .None => false,
         },
+        if tmux_fg { KeyOwner.Tmux } else { KeyOwner.Pty },
     )
     match action {
         .NewTab => if add_pane(mut ws) { 1i32 } else { -1i32 },
@@ -592,7 +638,7 @@ priv fn apply_event(mut ws: Workspace, ev: InputEvent) -> i32
             let _ = publish_title(ws)
             1i32
         } else { 0i32 },
-        _ => apply_focused(mut ws, ev, action),
+        _ => apply_focused(mut ws, forwarded, action, tmux_fg),
     }
 }
 
@@ -658,7 +704,7 @@ priv fn draw_rename(mut ws: Workspace) needs { native.Renderer } {
 /// Runs the tiled shells until the hold expires, the window is closed, or the
 /// last shell exits. Always closes every PTY and reaps every child.
 priv fn run_workspace(move ws: Workspace, hold_ms: u64, paste_text: str, paste_ms: u64) -> u8
-    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc } {
+    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs } {
     let handle: u64 = ws.window
     let _ = native.X11.set_autopaint(handle, 0i32)
     let _ = reflow(mut ws)
@@ -857,7 +903,7 @@ priv fn destroy(move ws: Workspace) -> bool
 /// PTYs sized to their Fibonacci rectangles, and run until `hold_ms` expires
 /// or the last shell exits.
 pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
-    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc } {
+    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs } {
     let spec = default_spec()
     let width: u32 = if options.width == 0u32 { spec.width } else { options.width }
     let height: u32 = if options.height == 0u32 { spec.height } else { options.height }
