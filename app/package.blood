@@ -1,0 +1,7 @@
+/// Bitty: a transparent Blood terminal with Fibonacci tiling.
+/// The bootstrap card wires only the minimal executable; window, PTY and rendering cards follow.
+Package {
+    name: "bitty"
+    src: "."
+    entry: "bitty.main"
+}

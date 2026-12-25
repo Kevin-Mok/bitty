@@ -1,0 +1,10 @@
+/// Bitty's entry point. The bootstrap card builds the smallest release executable that
+/// starts and exits cleanly with status 0.
+namespace bitty
+
+/// Release version: the one place the number lives.
+pub const VERSION: str = "0.1.0"
+
+pub fn main() -> u8 {
+    0
+}

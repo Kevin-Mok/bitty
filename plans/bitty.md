@@ -213,7 +213,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 
 ### Card checklist
 
-- [ ] bootstrap
+- [x] bootstrap
 - [ ] benchmark
 - [ ] window
 - [ ] shell
@@ -229,9 +229,21 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [ ] optimize
 - [ ] delivery
 
+### Bootstrap card evidence
+
+Verified 2026-12-25 with `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` and `clang-19`.
+
+- RED: `scripts/build --check` exited 3 with `error: no Blood workspace or package found in ... (no workspace.blood or package.blood)`, run before any workspace file existed.
+- Build: `scripts/build --check` exited 0 and produced `target/bitty`, `ELF 64-bit LSB pie executable, x86-64, ... stripped`, 95,864 bytes, in 0.23 s wall with a warm Blood store.
+- Smoke: `./target/bitty` exited 0 with empty stdout and stderr; `scripts/build --check` reruns it under `timeout 10` and requires exit 0 with silent output.
+- Checks: `blood check` exited 0 (`ok: check`), `blood test` exited 0 (`picked=1 enabled=1 executed=1 passed=1 failed=0`, test `main exits with status 0`), `blood lint` exited 0 with 0 findings.
+- Script contract: `--help` exited 0, unknown flag exited 2, `--json` parses, `--plain` output is glyph-free, and a failed build exits 3 with `"ok":false` JSON.
+- Compiler: `scripts/build` resolves `BLOOD_CC` from the environment, then `clang` on `PATH`, then the newest `/usr/lib/llvm-*/bin/clang`, and fails with an actionable error when none exists.
+- Generated `.blood/` and `target/` stay untracked; `.gitignore` belongs to the `profiles` card, so this commit stages named files only.
+
 ### Review notes
 
-Next, prove the bootstrap test fails before writing the Blood workspace. Record the exact release build and executable smoke check, output and exit status here. Each worker must include its evidence with its implementation. Keep raw runs, private paths and environment data out of public commits.
+Next, implement the `benchmark` card: measure Kitty and st prompt latency and reject blank-window false positives before any optimization claim.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 

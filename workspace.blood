@@ -1,0 +1,6 @@
+/// Bitty's workspace: the terminal application lives in `app/`.
+/// Pinned to the Blood 0.0.22 toolchain the plan targets.
+Workspace {
+    members: ["app"]
+    toolchain: "0.0.22"
+}

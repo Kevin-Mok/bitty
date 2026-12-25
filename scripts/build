@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Build the Bitty release executable (Blood 0.0.22) and smoke-check it.
+#
+# Usage:
+#   scripts/build                  # release build -> target/bitty
+#   scripts/build --check          # build, then run target/bitty and require a clean exit
+#   scripts/build --check --json   # same, machine-readable result on stdout
+#   scripts/build --dev            # unoptimized build
+#   scripts/build -o /tmp/bitty    # custom output path
+#
+# Exit codes: 0 success, 2 usage, 3 build or smoke-check failure.
+set -euo pipefail
+
+prog=scripts/build
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+out="$root/target/bitty"
+check=0
+json=0
+quiet=0
+plain=0
+details=0
+profile=release
+smoke_timeout=10
+
+usage() {
+    cat <<'USAGE'
+usage: scripts/build [-h] [--check] [--dev] [--json] [--quiet] [--plain] [--details] [-o PATH]
+
+Build the Bitty release executable and optionally smoke-check it.
+
+  --check           after the build, run the binary and require exit 0 with silent output
+  --dev             unoptimized build instead of the default release build
+  --json            print one JSON result object on stdout
+  --quiet           suppress success lines (errors still print)
+  --plain           ASCII output instead of emoji glyphs
+  --details         echo the full Blood build log to stderr
+  -o PATH           output path (default: target/bitty)
+  -h, --help        show this help
+
+Exit codes: 0 success, 2 usage, 3 build or smoke-check failure.
+USAGE
+}
+
+die_usage() { printf '%s\n' "$*" >&2; exit 2; }
+die_run() { printf '%s\n' "$*" >&2; exit 3; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h | --help) usage; exit 0 ;;
+        --check) check=1; shift ;;
+        --dev) profile=dev; shift ;;
+        --json) json=1; shift ;;
+        --quiet) quiet=1; shift ;;
+        --plain) plain=1; shift ;;
+        --details) details=1; shift ;;
+        -o)
+            [ $# -ge 2 ] || die_usage "error: -o needs a path"
+            out=$2
+            shift 2
+            ;;
+        -o=*)
+            out=${1#-o=}
+            shift
+            ;;
+        *)
+            die_usage "error: unknown argument: $1 (try --help)"
+            ;;
+    esac
+done
+
+[ -n "$out" ] || die_usage "error: -o needs a non-empty path"
+case "$out" in
+    /*) ;;
+    *) out="$root/$out" ;;
+esac
+
+if [ "$plain" -eq 1 ]; then
+    tag_build='[build]'
+    tag_ok='[ok]'
+    tag_fail='[fail]'
+else
+    tag_build='🔨'
+    tag_ok='✅'
+    tag_fail='❌'
+fi
+
+say() {
+    [ "$quiet" -eq 1 ] || printf '%s %s\n' "$tag_build" "$*" >&2
+}
+note() { [ "$json" -eq 1 ] || [ "$quiet" -eq 1 ] || printf '%s\n' "$*" >&2; }
+fail() { printf '%s %s\n' "$tag_fail" "$*" >&2; }
+
+command -v blood >/dev/null 2>&1 || die_run "error: blood not found on PATH (install Blood 0.0.22 or add ~/.blood/bin)"
+
+cc=${BLOOD_CC:-}
+if [ -z "$cc" ]; then
+    if command -v clang >/dev/null 2>&1; then
+        cc=$(command -v clang)
+    else
+        cc=$(ls -1 /usr/lib/llvm-*/bin/clang 2>/dev/null | sort -V | tail -n1 || true)
+    fi
+fi
+[ -n "$cc" ] && [ -x "$cc" ] || die_run "error: clang 16+ not found; install clang or set BLOOD_CC"
+export BLOOD_CC="$cc"
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+build_log="$tmp/build.log"
+build_args=(build bitty.main -o "$out")
+[ "$profile" = dev ] && build_args=(build --dev bitty.main -o "$out")
+
+say "Building $profile binary -> $out"
+started=$(date +%s)
+set +e
+(cd -- "$root" && blood "${build_args[@]}" >"$build_log" 2>&1)
+build_status=$?
+set -e
+elapsed=$(( $(date +%s) - started ))
+
+if [ "$build_status" -ne 0 ]; then
+    fail "Build failed (exit $build_status) after ${elapsed}s"
+    sed -n '1,80p' "$build_log" >&2
+    [ "$json" -eq 1 ] && printf '{"ok":false,"out":"%s","profile":"%s","build_seconds":%s,"build_exit_code":%s,"check":null}\n' \
+        "$out" "$profile" "$elapsed" "$build_status"
+    exit 3
+fi
+[ -f "$out" ] && [ -x "$out" ] || { fail "Build produced no executable at $out"; exit 3; }
+say "Built $out in ${elapsed}s"
+[ "$details" -eq 1 ] && sed -n '1,200p' "$build_log" >&2
+
+check_status=null
+check_exit=null
+check_stdout_bytes=null
+check_stderr_bytes=null
+
+if [ "$check" -eq 1 ]; then
+    say "Smoke-checking the executable (timeout ${smoke_timeout}s)"
+    check_started=$(date +%s)
+    set +e
+    timeout "$smoke_timeout" "$out" </dev/null >"$tmp/stdout" 2>"$tmp/stderr"
+    run_status=$?
+    set -e
+    check_elapsed=$(( $(date +%s) - check_started ))
+    stdout_bytes=$(wc -c <"$tmp/stdout")
+    stderr_bytes=$(wc -c <"$tmp/stderr")
+
+    if [ "$run_status" -eq 124 ]; then
+        fail "Executable did not exit within ${smoke_timeout}s"
+        check_status=fail
+    elif [ "$run_status" -ne 0 ]; then
+        fail "Executable exited $run_status (want 0)"
+        check_status=fail
+    elif [ "$stdout_bytes" -ne 0 ] || [ "$stderr_bytes" -ne 0 ]; then
+        fail "Executable printed output (stdout=${stdout_bytes}B stderr=${stderr_bytes}B), want silence"
+        sed -n '1,20p' "$tmp/stdout" >&2
+        sed -n '1,20p' "$tmp/stderr" >&2
+        check_status=fail
+    else
+        check_status=pass
+        say "Executable started and exited cleanly in ${check_elapsed}s"
+    fi
+    check_exit=$run_status
+    check_stdout_bytes=$stdout_bytes
+    check_stderr_bytes=$stderr_bytes
+
+    if [ "$check_status" = fail ]; then
+        [ "$json" -eq 1 ] && printf '{"ok":false,"out":"%s","profile":"%s","build_seconds":%s,"check":{"ok":false,"exit_code":%s,"stdout_bytes":%s,"stderr_bytes":%s}}\n' \
+            "$out" "$profile" "$elapsed" "$check_exit" "$check_stdout_bytes" "$check_stderr_bytes"
+        exit 3
+    fi
+fi
+
+if [ "$json" -eq 1 ]; then
+    printf '{"ok":true,"out":"%s","profile":"%s","build_seconds":%s,"check":{"ok":%s,"exit_code":%s,"stdout_bytes":%s,"stderr_bytes":%s}}\n' \
+        "$out" "$profile" "$elapsed" \
+        "$([ "$check_status" = pass ] && printf true || printf false)" \
+        "$check_exit" "$check_stdout_bytes" "$check_stderr_bytes"
+else
+    note "Bitty build OK"
+fi

@@ -1,0 +1,6 @@
+/// Bootstrap regression: the entry point reports a clean exit status.
+namespace bitty
+
+test "main exits with status 0" {
+    assert main() == 0
+}
