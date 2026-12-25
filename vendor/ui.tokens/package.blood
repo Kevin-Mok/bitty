@@ -1,0 +1,13 @@
+/// Vendored Blood 0.0.22 `pkg/ui/tokens` (MIT), required by `pkg/vt` for the
+/// shared cell/style/key constants and Unicode width tables. Upstream sources
+/// are pinned by digest and copied by `scripts/vendor --sync`; this manifest
+/// adapts the upstream batch globs to the vendored location.
+/// Do not edit the vendored `*.blood` files by hand.
+Package {
+    name: "ui.tokens"
+    src: "."
+    caps: []
+    batches: [
+        Batch { name: "ui.tokens", include: ["vendor/ui.tokens/*.blood"], exclude: ["vendor/ui.tokens/*_tests.blood"] }
+    ]
+}

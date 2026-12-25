@@ -1,0 +1,5 @@
+{
+  "allow": [
+    "while_push_grow"
+  ]
+}

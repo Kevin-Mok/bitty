@@ -7,6 +7,7 @@ Package {
     deps: [
         Dep { name: "native", allow_ffi: true }
         Dep { name: "pty", allow_ffi: true }
+        Dep { name: "vt" }
     ]
     ffi: Ffi {}
     batches: [

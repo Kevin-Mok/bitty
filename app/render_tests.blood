@@ -1,0 +1,50 @@
+/// Renderer card regression: cell metrics, color packing and dirty-row policy
+/// stay deterministic without X11 or Xft.
+namespace bitty
+
+test "grid_for_metrics derives cells from measured metrics" {
+    let grid: (u16, u16) = grid_for_metrics(960u32, 600u32, 9u32, 19u32)
+    assert grid.0 == 106u16
+    assert grid.1 == 31u16
+}
+
+test "grid_for_metrics clamps unusable windows to the plan minimum" {
+    let tiny: (u16, u16) = grid_for_metrics(100u32, 40u32, 9u32, 19u32)
+    assert tiny.0 == 24u16
+    assert tiny.1 == 8u16
+
+    let empty: (u16, u16) = grid_for_metrics(0u32, 0u32, 0u32, 0u32)
+    assert empty.0 == 24u16
+    assert empty.1 == 8u16
+}
+
+test "argb packs channels and resolves the palette" {
+    assert argb(0xFFu8, 0xCDu8, 0x00u8, 0x00u8) == 0xFFCD0000u32
+    let palette: vt.Palette = vt.Palette.default_dark()
+    let red: vt.Rgb = color_rgb(.Indexed(1u8), palette, .Foreground)
+    assert red.r == 0xCDu8
+    assert red.g == 0x00u8
+    assert red.b == 0x00u8
+    let fg: vt.Rgb = color_rgb(.Default, palette, .Foreground)
+    assert fg.r == 0xE5u8
+}
+
+test "256-color and truecolor cells resolve without the 16-color table" {
+    let palette: vt.Palette = vt.Palette.default_dark()
+    let orange: vt.Rgb = color_rgb(.Indexed(208u8), palette, .Foreground)
+    assert orange.r == 0xFFu8
+    assert orange.g == 0x87u8
+    assert orange.b == 0x00u8
+    let custom: vt.Rgb = color_rgb(.Rgb { r: 80u8, g: 160u8, b: 255u8 }, palette, .Foreground)
+    assert custom.r == 80u8
+    assert custom.g == 160u8
+    assert custom.b == 255u8
+}
+
+test "render status codes name every failure stage" {
+    assert RENDER_OK == 0u8
+    assert RENDER_WINDOW_FAILED == 1u8
+    assert RENDER_SURFACE_FAILED == 2u8
+    assert RENDER_IO_FAILED == 3u8
+    assert RENDER_CLOSE_FAILED == 4u8
+}

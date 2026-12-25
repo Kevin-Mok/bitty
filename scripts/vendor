@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Vendor Bitty's PTY dependency from the pinned Blood 0.0.22 checkout.
+# Vendor Bitty's pinned Blood 0.0.22 dependencies.
 #
-# Blood's own `pkg/pty` is MIT-licensed and remains the upstream source. Bitty
-# vendors the POSIX C backend and both Blood backends so builds stay offline and
-# reproducible instead of fetching a Git dependency.
+# Blood's own `pkg/pty`, `pkg/vt` and `pkg/ui/tokens` are MIT-licensed and stay
+# the upstream source. Bitty vendors them so builds stay offline and reproducible
+# instead of fetching Git dependencies.
 #
 # Usage:
-#   scripts/vendor --check    # verify vendored files against the pinned hashes
+#   scripts/vendor --check    # verify vendored files against the pinned digests
 #   scripts/vendor --sync     # copy from the pinned checkout, then verify
 #
 # Environment:
@@ -24,13 +24,18 @@ usage() {
     cat <<'USAGE'
 usage: scripts/vendor [--check | --sync] [-h]
 
-Vendor or verify Blood's pkg/pty sources at the pinned v0.0.22 checkout.
+Vendor or verify Blood's pkg/pty, pkg/vt and pkg/ui/tokens sources at the
+pinned v0.0.22 checkout.
 
-  --check   verify vendor/pty files match the pinned SHA-256 digests (default)
+  --check   verify vendor/pty files match their pinned SHA-256 digests and
+            vendor/vt + vendor/ui.tokens match their pinned tree digests (default)
   --sync    copy pkg/pty/pty.c, pkg/pty/pty.blood, pkg/pty/win_conpty.blood,
-            and LICENSE from the pinned checkout, then verify them
+            and LICENSE from the pinned checkout, plus the non-test pkg/vt and
+            pkg/ui/tokens Blood sources, then verify everything
   -h        show this help
 
+The vendored package manifests (`package.blood`) are Bitty-owned and excluded
+from the tree digest; all other vendored files are upstream copies.
 Environment: BITTY_BLOOD_REF (default ~/coding/ranger-blood/.ref/blood)
 Exit codes: 0 pass, 2 usage, 3 drift or mismatch.
 USAGE
@@ -58,6 +63,13 @@ expected() {
     esac
 }
 
+expected_tree() {
+    case "$1" in
+        vt) printf '%s\n' 195b205a6a63153c98f987aba46ef19f660d0b0ce62912a5dcae5f052b4ad21f ;;
+        ui.tokens) printf '%s\n' 6d57ad8d067085b25c951e2e7b5531d709ae56168d6224d80145b5295e9b07d7 ;;
+    esac
+}
+
 verify_dest() {
     local name=$1 want got
     want=$(expected "$name")
@@ -68,6 +80,25 @@ verify_dest() {
     fi
 }
 
+tree_digest() {
+    local dir=$1
+    (cd -- "$dir" && find . -type f ! -name package.blood | LC_ALL=C sort |
+        while IFS= read -r file; do sha256sum -- "$file"; done) | sha256sum | cut -d' ' -f1
+}
+
+verify_tree() {
+    local label=$1 dir=$2 want got
+    want=$(expected_tree "$label")
+    [ -n "$want" ] || die_drift "error: no pinned tree digest for $label"
+    if [ ! -d "$dir" ]; then
+        die_drift "error: missing $dir (run scripts/vendor --sync)"
+    fi
+    got=$(tree_digest "$dir")
+    if [ "$got" != "$want" ]; then
+        die_drift "error: $label tree digest $got, want $want (run scripts/vendor --sync)"
+    fi
+}
+
 source_pin() {
     [ -d "$ref/.git" ] || die_drift "error: $ref is not the Blood Git checkout (set BITTY_BLOOD_REF)"
     local head
@@ -75,16 +106,24 @@ source_pin() {
     if [ "$head" != "$pin" ]; then
         die_drift "error: $ref HEAD $head, want pinned $pin"
     fi
-    local name
-    for name in pty.c pty.blood win_conpty.blood LICENSE; do
-        if [ -f "$ref/pkg/pty/$name" ]; then
-            :
-        elif [ "$name" = LICENSE ] && [ -f "$ref/LICENSE" ]; then
-            :
-        else
-            die_drift "error: missing $ref/pkg/pty/$name"
-        fi
+    local path
+    for path in pkg/pty/pty.c pkg/pty/pty.blood pkg/pty/win_conpty.blood pkg/vt/package.blood \
+        pkg/ui/tokens/package.blood LICENSE; do
+        [ -e "$ref/$path" ] || die_drift "error: missing $ref/$path"
     done
+}
+
+sync_tree() {
+    local src=$1 dir=$2 file rel
+    mkdir -p -- "$dir"
+    find "$dir" -type f ! -name package.blood -delete
+    find "$src" -type f ! -name '*_tests.blood' ! -name package.blood -print0 |
+        while IFS= read -r -d '' file; do
+            rel=${file#"$src/"}
+            mkdir -p -- "$dir/$(dirname -- "$rel")"
+            cp -- "$file" "$dir/$rel"
+        done
+    cp -- "$ref/LICENSE" "$dir/LICENSE"
 }
 
 sync_dest() {
@@ -92,6 +131,8 @@ sync_dest() {
     mkdir -p -- "$dest"
     cp -- "$ref/pkg/pty/pty.c" "$ref/pkg/pty/pty.blood" \
         "$ref/pkg/pty/win_conpty.blood" "$ref/LICENSE" "$dest/"
+    sync_tree "$ref/pkg/vt" "$root/vendor/vt"
+    sync_tree "$ref/pkg/ui/tokens" "$root/vendor/ui.tokens"
 }
 
 if [ "$mode" = sync ]; then
@@ -106,4 +147,6 @@ verify_dest pty.c
 verify_dest pty.blood
 verify_dest win_conpty.blood
 verify_dest LICENSE
-printf '[ok] vendored Blood %s pkg/pty sources verified\n' "${pin:0:7}"
+verify_tree vt "$root/vendor/vt"
+verify_tree ui.tokens "$root/vendor/ui.tokens"
+printf '[ok] vendored Blood %s pkg/pty + pkg/vt + pkg/ui/tokens sources verified\n' "${pin:0:7}"

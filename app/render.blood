@@ -1,0 +1,377 @@
+/// Renderer card: draw Blood VT cells through Xft into the window card's ARGB
+/// surface. `View` owns the emulator, resolves styles against the VT palette and
+/// repaints only dirty rows plus the cells the cursor moved between. The demo
+/// (wired from `main` through `BITTY_RENDER_DEMO_MS`) feeds two deterministic VT
+/// frames and reports metrics over stdout so the acceptance harness can prove
+/// cells, colours, cursor, Unicode and dirty-row scoping with real pixels.
+namespace bitty
+
+pub const RENDER_OK: u8 = 0u8
+pub const RENDER_WINDOW_FAILED: u8 = 1u8
+pub const RENDER_SURFACE_FAILED: u8 = 2u8
+pub const RENDER_IO_FAILED: u8 = 3u8
+pub const RENDER_CLOSE_FAILED: u8 = 4u8
+
+/// The window card's background RGB (0x1E1E1E), reused for row erasure and cursor
+/// contrast until the `appearance` card owns the theme.
+pub const SURFACE_BG_R: u8 = 0x1Eu8
+pub const SURFACE_BG_G: u8 = 0x1Eu8
+pub const SURFACE_BG_B: u8 = 0x1Eu8
+
+/// Deterministic first frame: ANSI red and blue backgrounds, Unicode text,
+/// 256-colour and truecolor foregrounds, and a cursor away from the coloured
+/// rows. Row 2 stays untouched by the second frame so dirty-row scoping is
+/// observable.
+pub const DEMO_INITIAL: str =
+    "\x1b[1;1H\x1b[41m          \x1b[0m\x1b[3;1H\x1b[44m          \x1b[0m\x1b[4;1Hé→✓\x1b[5;1H\x1b[38;5;208m256 orange\x1b[0m\x1b[6;1H\x1b[38;2;80;160;255mtruecolor\x1b[0m\x1b[10;13H"
+
+/// Second frame: recolour row 0 green and move the cursor onto it. Nothing in
+/// row 2 changes, so a correct dirty-row renderer never repaints it.
+pub const DEMO_STEP: str = "\x1b[1;1H\x1b[42m          \x1b[0m\x1b[1;3H"
+
+/// Pack unpremultiplied channels into one ARGB word.
+pub fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    (a.to_u32() << 24u32) | (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+}
+
+/// Resolve a VT colour against its palette, falling back to `target` for default.
+pub fn color_rgb(c: vt.Color, palette: vt.Palette, target: vt.ColorTarget) -> vt.Rgb {
+    match c {
+        .Default => palette.get(target),
+        .Indexed(idx) => palette.get(.Palette(idx)),
+        .Rgb { r, g, b } => vt.Rgb.new(r, g, b),
+    }
+}
+
+/// Cell grid from measured glyph metrics. Clamps to the plan's 24x8 minimum;
+/// a zero or unusable metric yields the minimum grid rather than a trap.
+pub fn grid_for_metrics(width: u32, height: u32, cell_w: u32, cell_h: u32) -> (u16, u16) {
+    let cols: u32 = if cell_w == 0u32 { 0u32 } else { width / cell_w }
+    let rows: u32 = if cell_h == 0u32 { 0u32 } else { height / cell_h }
+    (
+        if cols < 24u32 { 24u32 } else { cols }.to_u16(),
+        if rows < 8u32 { 8u32 } else { rows }.to_u16(),
+    )
+}
+
+/// Live window plus render surface geometry and measured cell metrics.
+@derive(Copy)
+pub struct Surface {
+    window: u64,
+    render: u64,
+    width: u32,
+    height: u32,
+    cell_w: u32,
+    cell_h: u32,
+    ascent: u32,
+    cols: u64,
+    rows: u64,
+    bg_argb: u32,
+}
+
+/// VT emulator plus the surface it paints and the last cursor cell, so the two
+/// cursor rows are repainted even when the emulator's dirty bits do not mark them.
+pub struct View {
+    term: vt.Terminal,
+    surface: Surface,
+    prev_row: u64,
+    prev_col: u64,
+    has_prev: bool,
+}
+
+pub fn View.create(surface: Surface) -> View {
+    let term: vt.Terminal = vt.Terminal.new(surface.rows, surface.cols)
+    View {
+        term,
+        surface,
+        prev_row: 0u64,
+        prev_col: 0u64,
+        has_prev: false,
+    }
+}
+
+pub fn View.feed(mut v: View, bytes: [u8]) {
+    v.term.feed(bytes)
+}
+
+priv fn rows_has(rows: std.Vec<u64>, row: u64) -> bool {
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows[i] == row {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cell_text(cell: vt.Cell, term: vt.Terminal, row: u64, col: u64) -> str {
+    match cell.content() {
+        .Scalar(cp) => std.text.from_scalar(cp),
+        .Grapheme(_) => term.grapheme_at(row, col),
+        .Empty => "",
+        .BgPalette(_) => "",
+        .BgRgb { .. } => "",
+    }
+}
+
+/// Repaint one row: erase it to the translucent surface background, fill
+/// non-default cell backgrounds, then composite glyphs and the cursor block.
+priv fn draw_row(v: View, row: u64) -> bool needs { native.Renderer } {
+    let s: Surface = v.surface
+    let y: u32 = (row * s.cell_h.to_u64()).to_u32()
+    if native.Renderer.fill(s.render, 0u32, y, s.width, s.cell_h, s.bg_argb) != 0i32 {
+        return false
+    }
+    let cursor: vt.Cursor = v.term.cursor()
+    let ok: bool = true
+    let col: u64 = 0u64
+    while col < s.cols {
+        let cell: vt.Cell = v.term.cell(row, col)
+        let wide_tail: bool = cell.width() is .WideTail
+        if !wide_tail {
+            let style: vt.Style = v.term.style_at(row, col)
+            let reverse: bool = style.has_attr(vt.ATTR_REVERSE)
+            let fg_color: vt.Color = if reverse { style.bg() } else { style.fg() }
+            let bg_color: vt.Color = if reverse { style.fg() } else { style.bg() }
+            let fg_target: vt.ColorTarget = if reverse { .Background } else { .Foreground }
+            let bg_target: vt.ColorTarget = if reverse { .Foreground } else { .Background }
+            let fg: vt.Rgb = color_rgb(fg_color, v.term.palette, fg_target)
+            let bg: vt.Rgb = color_rgb(bg_color, v.term.palette, bg_target)
+            let x: u32 = (col * s.cell_w.to_u64()).to_u32()
+            let bg_default: bool = bg_color is .Default
+            if !bg_default {
+                if native.Renderer.fill(s.render, x, y, s.cell_w, s.cell_h,
+                        argb(0xFFu8, bg.r, bg.g, bg.b)) != 0i32 {
+                    ok = false
+                }
+            }
+            let is_cursor: bool = cursor.visible && cursor.row == row && cursor.col == col
+            if is_cursor {
+                let c: vt.Rgb = v.term.palette_color(.Cursor)
+                if native.Renderer.fill(s.render, x, y, s.cell_w, s.cell_h,
+                        argb(0xFFu8, c.r, c.g, c.b)) != 0i32 {
+                    ok = false
+                }
+                let text: str = cell_text(cell, v.term, row, col)
+                if text.len > 0u64 {
+                    if native.Renderer.text(s.render, x, y + s.ascent,
+                            argb(0xFFu8, SURFACE_BG_R, SURFACE_BG_G, SURFACE_BG_B), text) != 0i32 {
+                        ok = false
+                    }
+                }
+            } else if !style.has_attr(vt.ATTR_HIDDEN) {
+                let text: str = cell_text(cell, v.term, row, col)
+                if text.len > 0u64 {
+                    if native.Renderer.text(s.render, x, y + s.ascent,
+                            argb(0xFFu8, fg.r, fg.g, fg.b), text) != 0i32 {
+                        ok = false
+                    }
+                }
+            }
+        }
+        col += 1u64
+    }
+    ok
+}
+
+/// Repaint dirty rows (or every row when `force`) plus cursor movement rows.
+/// Returns the rows actually drawn so the demo can report them.
+pub fn View.render(mut v: View, force: bool) -> (std.Vec<u64>, bool) needs { native.Renderer } {
+    let rows: std.Vec<u64> = std.Vec.new<u64>()
+    let row: u64 = 0u64
+    while row < v.surface.rows {
+        if force || v.term.is_dirty(row) {
+            rows.push(row)
+        }
+        row += 1u64
+    }
+    let cursor: vt.Cursor = v.term.cursor()
+    if cursor.visible {
+        if !v.has_prev || cursor.row != v.prev_row || cursor.col != v.prev_col {
+            if !rows_has(rows, cursor.row) {
+                rows.push(cursor.row)
+            }
+            if v.has_prev && !rows_has(rows, v.prev_row) {
+                rows.push(v.prev_row)
+            }
+        }
+    }
+    v.prev_row = cursor.row
+    v.prev_col = cursor.col
+    v.has_prev = true
+    let ok: bool = true
+    for r in rows {
+        if !draw_row(v, r) {
+            ok = false
+        }
+    }
+    v.term.clear_dirty()
+    if native.Renderer.flush(v.surface.render) != 0i32 {
+        ok = false
+    }
+    (rows, ok)
+}
+
+/// Recompute the grid after a window resize. Cell metrics stay font-owned.
+pub fn View.resize(mut v: View, width: u32, height: u32) needs { native.Renderer } {
+    let (cols, rows) = grid_for_metrics(width, height, v.surface.cell_w, v.surface.cell_h)
+    v.surface.width = width
+    v.surface.height = height
+    v.surface.cols = cols.to_u64()
+    v.surface.rows = rows.to_u64()
+    let _ = native.Renderer.resize(v.surface.render, width, height)
+    v.term.resize(rows.to_u64(), cols.to_u64())
+}
+
+priv fn emit(line: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn trace_start(s: Surface) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"event\":\"start\",\"width\":")
+    b.push_u64(s.width.to_u64())
+    b.push_str(",\"height\":")
+    b.push_u64(s.height.to_u64())
+    b.push_str(",\"cell_w\":")
+    b.push_u64(s.cell_w.to_u64())
+    b.push_str(",\"cell_h\":")
+    b.push_u64(s.cell_h.to_u64())
+    b.push_str(",\"ascent\":")
+    b.push_u64(s.ascent.to_u64())
+    b.push_str(",\"cols\":")
+    b.push_u64(s.cols)
+    b.push_str(",\"rows\":")
+    b.push_u64(s.rows)
+    b.push_str("}\n")
+    b.to_str() ?? ""
+}
+
+priv fn trace_frame(frame: u64, rows: std.Vec<u64>, cursor: vt.Cursor) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"event\":\"frame\",\"frame\":")
+    b.push_u64(frame)
+    b.push_str(",\"rows\":[")
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        b.push_u64(rows[i])
+        i += 1u64
+    }
+    b.push_str("],\"cursor\":[")
+    b.push_u64(cursor.row)
+    b.push_str(",")
+    b.push_u64(cursor.col)
+    b.push_str("]}\n")
+    b.to_str() ?? ""
+}
+
+/// Demo entry: open the window and Xft surface, measure cells, then paint an
+/// initial frame and one dirty-row update after `step_ms`. Reports metrics and
+/// the exact rows each frame painted on stdout.
+pub fn render_demo(hold_ms: u64, step_ms: u64) -> u8
+    needs { native.X11, native.Renderer, std.sys.Stdio } {
+    let spec = default_spec()
+    let window: u64 = native.X11.create(
+        spec.width,
+        spec.height,
+        alpha_byte(spec.alpha_percent),
+    )
+    if window == 0u64 {
+        return RENDER_WINDOW_FAILED
+    }
+    if native.X11.wait_mapped(window, 2000u32) != 0i32 {
+        let _ = native.X11.close(window)
+        return RENDER_WINDOW_FAILED
+    }
+    let render: u64 = native.Renderer.open(native.X11.window(window))
+    if render == 0u64 {
+        let _ = native.X11.close(window)
+        return RENDER_SURFACE_FAILED
+    }
+    let geometry: u64 = native.X11.geometry(window)
+    let width: u32 = (geometry >> 32u64).to_u32()
+    let height: u32 = (geometry & 0xFFFF_FFFFu64).to_u32()
+    let metrics: u64 = native.Renderer.metrics(render)
+    let cell_w: u32 = (metrics >> 32u64).to_u32()
+    let cell_h: u32 = (metrics & 0xFFFF_FFFFu64).to_u32()
+    let ascent: u32 = native.Renderer.ascent(render)
+    let (cols, rows) = grid_for_metrics(width, height, cell_w, cell_h)
+    let alpha: u8 = native.X11.alpha(window).to_u8()
+    let surface: Surface = Surface {
+        window,
+        render,
+        width,
+        height,
+        cell_w,
+        cell_h,
+        ascent,
+        cols: cols.to_u64(),
+        rows: rows.to_u64(),
+        bg_argb: argb(alpha, SURFACE_BG_R, SURFACE_BG_G, SURFACE_BG_B),
+    }
+    let view: View = View.create(surface)
+    view.feed(DEMO_INITIAL)
+    let (drawn, painted) = view.render(true)
+    let cursor: vt.Cursor = view.term.cursor()
+    let _ = emit(trace_start(surface))
+    let _ = emit(trace_frame(1u64, drawn, cursor))
+    if !painted {
+        let _ = native.Renderer.close(render)
+        let _ = native.X11.close(window)
+        return RENDER_IO_FAILED
+    }
+    let started: u64 = std.perf.now_ns()
+    let deadline: u64 = started + hold_ms * 1_000_000u64
+    let step_at: u64 = started + step_ms * 1_000_000u64
+    let stepped: bool = false
+    let outcome: u8 = RENDER_OK
+    while std.perf.now_ns() < deadline {
+        let held: i32 = native.X11.hold(window, 10u32)
+        if held == 3i32 {
+            break
+        }
+        if held != 0i32 {
+            outcome = RENDER_IO_FAILED
+            break
+        }
+        if !stepped && std.perf.now_ns() >= step_at {
+            view.feed(DEMO_STEP)
+            let (rows_2, painted_2) = view.render(false)
+            let cursor_2: vt.Cursor = view.term.cursor()
+            let _ = emit(trace_frame(2u64, rows_2, cursor_2))
+            if !painted_2 {
+                outcome = RENDER_IO_FAILED
+                break
+            }
+            stepped = true
+        }
+        let now_geometry: u64 = native.X11.geometry(window)
+        let now_width: u32 = (now_geometry >> 32u64).to_u32()
+        let now_height: u32 = (now_geometry & 0xFFFF_FFFFu64).to_u32()
+        if now_width != view.surface.width || now_height != view.surface.height {
+            view.resize(now_width, now_height)
+            let (rows_3, painted_3) = view.render(true)
+            let cursor_3: vt.Cursor = view.term.cursor()
+            let _ = emit(trace_frame(3u64, rows_3, cursor_3))
+            if !painted_3 {
+                outcome = RENDER_IO_FAILED
+                break
+            }
+        }
+    }
+    let surface_closed: i32 = native.Renderer.close(view.surface.render)
+    let window_closed: i32 = native.X11.close(view.surface.window)
+    if surface_closed != 0i32 || window_closed != 0i32 {
+        return RENDER_CLOSE_FAILED
+    }
+    outcome
+}

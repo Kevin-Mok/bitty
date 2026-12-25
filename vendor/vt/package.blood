@@ -1,0 +1,14 @@
+/// Vendored Blood 0.0.22 `pkg/vt` (MIT), the plan's terminal emulator.
+/// Upstream sources are pinned by digest and copied by `scripts/vendor --sync`;
+/// this manifest adapts the upstream batch globs to the vendored location and
+/// drops the upstream test-only dependencies (`pkg/terminal`, `pkg/verify`).
+/// Do not edit the vendored `*.blood` files by hand.
+Package {
+    name: "vt"
+    src: "."
+    caps: []
+    deps: [Dep { name: "ui.tokens" }]
+    batches: [
+        Batch { name: "vt", include: ["vendor/vt/*.blood"], exclude: ["vendor/vt/*_tests.blood"] }
+    ]
+}

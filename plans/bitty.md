@@ -222,7 +222,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] benchmark
 - [x] window
 - [x] shell
-- [ ] renderer
+- [x] renderer
 - [ ] input
 - [ ] appearance
 - [ ] history
@@ -335,9 +335,42 @@ Accepted risks:
 - Normal demo exit paths reap the child; an external `SIGKILL` of Bitty was not exercised. Linux closes the PTY master on process death, which should hang up the shell, but this is not automated evidence.
 - The harness relies on `/proc` (children, `fd/0`, `stat`) and Linux PTY slave paths.
 
+### Renderer card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19, Xft/fontconfig and a private Xvfb display. The owner's desktop was never targeted.
+
+- RED: `env -u DISPLAY blood test` exited 2 with `refused=1` and `unbound_name: grid_for_metrics`, `argb` and `RENDER_OK` before `app/render.blood` existed. `xvfb-run -a ... python3 tests/render_check.py --binary target/bitty` exited 3 with `[fail] Bitty exited before reporting render start (0)` against the shell-card binary.
+- Vendoring: `scripts/vendor --check` and `scripts/vendor --sync` each exited 0 with `[ok] vendored Blood 0d07ddc pkg/pty + pkg/vt + pkg/ui/tokens sources verified`. `pkg/vt` (29 non-test files) and `pkg/ui/tokens` (12 non-test files) are byte copies of the pinned checkout; their tree digests are pinned in `scripts/vendor` and the vendored `package.blood` manifests are Bitty-owned.
+- Build and smoke: `env -u DISPLAY scripts/build --check --json` exited 0 with `"ok":true` and a silent 0-byte stdout/stderr, exit 0.
+- Checks: `env -u DISPLAY blood test` exited 0 with `picked=14 passed=14 failed=0` (13 executed on the first full run; the final run reported 2 executed plus 12 cached after the last test was added); `blood check` exited 0; `blood lint` exited 0 with `0 lint findings`.
+- Acceptance: `xvfb-run -a --server-args="-screen 0 1280x800x24" env BITTY_BENCH_PRIVATE_X=1 python3 tests/render_check.py --plain --json` exited 0 with `"ok":true`. Measured Xft metrics were `16x32` cells with ascent 25 in a `60x18` grid at 960x600. Observed pixels: ANSI red `(205,0,0)`, blue `(0,0,238)`, updated green `(0,205,0)`, cursor `(255,255,255)`, 58 orange 256-colour pixels, 38 truecolor pixels, and text pixels in all three Unicode cells (`é`, `→`, `✓`). The dirty-row update painted only rows `[0,9]`; untouched row 2 stayed byte-identical `(0,0,238,255)` and empty cells kept the premultiplied translucent background `(21,21,21,179)`. The window closed and Bitty exited 0.
+- Non-vacuity, scratch builds under `/tmp/opencode`:
+  * forcing a full redraw on the update failed with `[fail] update repainted untouched row 2 (rows [0..17])`, exit 3.
+  * disabling the cursor block failed with `[fail] cursor block pixel (21,21,21,179), want (255,255,255)`, exit 3.
+  * blanking cell text failed with `[fail] Unicode glyph column 0 painted fewer than 15 text pixels`, exit 3.
+- Regressions: `tests/window_check.py` exited 0 (`[ok] transparent ARGB window opened, resized and closed`); `tests/session_check.py` exited 0 (`[ok] Fish session starts, accepts typed input, exits and reaps cleanly`); `scripts/bench --xvfb --self-check` exited 0 with `13 passed`; `DISPLAY=:1 python3 tests/render_check.py` exited 4 with `refusing: DISPLAY=:1 is not served by a local Xvfb process`.
+
+Implementation notes and deviations:
+
+- The plan's Blood VT emulator is now vendored as workspace members `vendor/vt` and `vendor/ui.tokens`, with `Dep { name: "vt" }` in `app/package.blood`; `vendor/pty` remains unchanged. `scripts/vendor` gained recursive tree sync/verify for the two new trees and `vendor/vt/LICENSE`/`vendor/ui.tokens/LICENSE`. These are declared additions beyond the card's four owned paths, like the shell card's `vendor/pty`.
+- `native/render.blood` is the FFI binding file for `native/render.c`/`native/render.h`; the C surface opens its own X display connection, reads the window's visual/colormap, and draws premultiplied rectangles with `PictOpSrc` plus glyph runs with Xft.
+- `app/render.blood` owns the `Surface`/`View` model: VT dirty bits plus cursor-row tracking drive repaint, default backgrounds stay translucent, ANSI/256/truecolor cells and reverse video resolve through `vt.Palette`, and the cursor is an opaque block with background-coloured text.
+- `app/main.blood` gained `BITTY_RENDER_DEMO_MS` and `BITTY_RENDER_STEP_MS`; demo mode prints metrics and frame rows as JSON lines on stdout, while the default build stays silent. `app/main_tests.blood` now provides `std.sys.Stdio.Capture` alongside `std.sys.Env.Test`.
+- `blood-lint.json` allows the `while_push_grow` advice rule because pinned `pkg/vt` code we must not edit triggers it; no correctness rule is disabled.
+- `app/render_tests.blood` pins measured-grid clamping, ARGB packing, palette/256/truecolor resolution and status codes.
+
+Accepted risks:
+
+- PTY bytes are still drained but not fed into the VT emulator; the demo renders deterministic VT frames. `app/session.blood` and its 8x16 PTY grid are unchanged because the card does not own them, so Fish output stays invisible until session integration.
+- Bold faces, underline/undercurls, strike, blink and wide-CJK fallback are not drawn yet; the `appearance` card owns the final font, palette and zoom, and Unicode coverage here is accented Latin, an arrow and a check mark.
+- Row erasure uses `0x1E1E1E` from `app/render.blood`, duplicating `native/x11.c`'s background constant until the theme takes one owner.
+- Non-default cell backgrounds are filled one cell at a time and glyph drawing is one `XftDrawStringUtf8` per cell, with only a 64-entry colour cache; batching and glyph caching belong to the `optimize` loop.
+- Automated checks read Xvfb's pre-composite pixels only; real-desktop transparency, picom blending and multi-monitor behavior remain manual owner checks.
+- Xft may use subpixel antialiasing, so text assertions use relaxed luminance/alpha thresholds and pixel counts rather than exact fringes.
+
 ### Review notes
 
-Next, implement the `renderer` card: draw VT cells, colors, cursor, Unicode and dirty rows through Xft. Replace the shell card's approximate 8x16 PTY grid with measured glyph metrics, and feed the drained PTY bytes into the Blood VT emulator.
+Next, implement the `input` card: route X11 keyboard, mouse, focus and bracketed paste into the PTY, then feed the drained bytes into `bitty.View` so the shell session renders for real. Session integration should also replace the shell card's approximate 8x16 PTY grid with `grid_for_metrics` and the measured Xft metrics.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 

@@ -4,11 +4,12 @@ Package {
     name: "native"
     src: "."
     ffi: Ffi {
-        symbols: ["bitty_x11_*"]
+        symbols: ["bitty_x11_*", "bitty_render_*"]
         linux: Link {
-            c_sources: ["x11.c"]
+            c_sources: ["x11.c", "render.c"]
             include_dirs: ["."]
-            libs: ["X11"]
+            c_flags: ["-I/usr/include/freetype2"]
+            libs: ["X11", "Xft", "Xrender"]
         }
     }
     batches: [

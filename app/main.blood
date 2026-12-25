@@ -1,5 +1,7 @@
 /// Bitty's entry point. The bootstrap default stays a silent, immediate exit 0;
-/// `BITTY_WINDOW_DEMO_MS=<ms>` runs the window card's verification mode, and
+/// `BITTY_WINDOW_DEMO_MS=<ms>` runs the window card's verification mode,
+/// `BITTY_RENDER_DEMO_MS=<ms>` runs the renderer card's VT/Xft demo
+/// (`BITTY_RENDER_STEP_MS` sets its dirty-row update delay), and
 /// `BITTY_SESSION_DEMO_MS=<ms>` runs the shell card's PTY session demo
 /// (`BITTY_SHELL` may pick another interactive program).
 namespace bitty
@@ -14,11 +16,19 @@ priv fn demo_ms(name: str) -> u64 needs { std.sys.Env } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env } {
-    provide { native.X11, pty.PtySys, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { native.X11, native.Renderer, pty.PtySys, std.os.Libc } {
         let window_demo_ms: u64 = demo_ms("BITTY_WINDOW_DEMO_MS")
         if window_demo_ms != 0u64 {
             return window_demo(window_demo_ms)
+        }
+        let render_demo_ms: u64 = demo_ms("BITTY_RENDER_DEMO_MS")
+        if render_demo_ms != 0u64 {
+            let step_ms: u64 = match std.sys.Env.var("BITTY_RENDER_STEP_MS") {
+                .Some(text) => std.num.parse_u64(text) ?? 1200u64,
+                .None => 1200u64,
+            }
+            return render_demo(render_demo_ms, step_ms)
         }
         let session_demo_ms: u64 = demo_ms("BITTY_SESSION_DEMO_MS")
         if session_demo_ms == 0u64 {
