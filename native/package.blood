@@ -4,9 +4,9 @@ Package {
     name: "native"
     src: "."
     ffi: Ffi {
-        symbols: ["bitty_x11_*", "bitty_render_*"]
+        symbols: ["bitty_x11_*", "bitty_render_*", "bitty_clipboard_*"]
         linux: Link {
-            c_sources: ["x11.c", "render.c"]
+            c_sources: ["x11.c", "render.c", "clipboard.c"]
             include_dirs: ["."]
             c_flags: ["-I/usr/include/freetype2"]
             libs: ["X11", "Xft", "Xrender"]

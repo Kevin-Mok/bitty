@@ -157,6 +157,75 @@ pub fn mouse_event(kind: u32, button: u32, x: i32, y: i32, mods_bits: u32,
     }
 }
 
+/// Host-level actions the session must handle instead of forwarding bytes to
+/// the PTY: Kitty scrollback/copy/paste shortcuts and Bitty's own selection.
+@derive(Copy, Eq)
+pub enum HostAction {
+    Send,
+    Ignore,
+    Scroll(vt.ScrollTarget),
+    BeginSelection,
+    ExtendSelection,
+    FinishSelection,
+    Copy,
+    PastePrimary,
+    PasteClipboard,
+}
+
+/// Decide whether one queued X11 event belongs to the host or the PTY.
+/// Scrollback binds follow the desktop Kitty config (`shift+page_up`,
+/// `shift+page_down`, `ctrl+shift+end`); selection and middle-click paste only
+/// win while no application owns the mouse, matching Kitty's mouse protocol
+/// precedence. Shift forces wheel scrolling even inside a mouse-tracking app.
+pub fn host_action(kind: u32, keysym: u32, mods_bits: u32, button: u32,
+                   mouse_tracking: bool) -> HostAction {
+    let ctrl: bool = (mods_bits & MOD_CTRL) != 0u32
+    let shift: bool = (mods_bits & MOD_SHIFT) != 0u32
+    match kind {
+        INPUT_KEY => {
+            if shift && keysym == KS_PAGE_UP {
+                return .Scroll(vt.ScrollTarget.PageUp)
+            }
+            if shift && keysym == KS_PAGE_DOWN {
+                return .Scroll(vt.ScrollTarget.PageDown)
+            }
+            if ctrl && shift && keysym == KS_END {
+                return .Scroll(vt.ScrollTarget.Bottom)
+            }
+            if ctrl && shift && (keysym == 0x0063u32 || keysym == 0x0043u32) {
+                return .Copy
+            }
+            if ctrl && shift && (keysym == 0x0076u32 || keysym == 0x0056u32) {
+                return .PasteClipboard
+            }
+            .Send
+        },
+        INPUT_BUTTON => match button {
+            1u32 => if mouse_tracking { .Send } else { .BeginSelection },
+            2u32 => if mouse_tracking { .Send } else { .PastePrimary },
+            4u32 => if mouse_tracking && !shift {
+                .Send
+            } else {
+                .Scroll(vt.ScrollTarget.Delta(HISTORY_WHEEL_LINES))
+            },
+            5u32 => if mouse_tracking && !shift {
+                .Send
+            } else {
+                .Scroll(vt.ScrollTarget.Delta(0i64 - HISTORY_WHEEL_LINES))
+            },
+            _ => .Send,
+        },
+        INPUT_RELEASE => match button {
+            1u32 => if mouse_tracking { .Send } else { .FinishSelection },
+            2u32 => if mouse_tracking { .Send } else { .Ignore },
+            4u32 | 5u32 => if mouse_tracking && !shift { .Send } else { .Ignore },
+            _ => .Send,
+        },
+        INPUT_MOTION => if mouse_tracking { .Send } else { .ExtendSelection },
+        _ => .Send,
+    }
+}
+
 /// Encode one queued X11 event for the PTY. Alt acts as Meta on Linux (xterm
 /// sends `ESC` + key), and unmapped keys encode nothing so the PTY is untouched.
 pub fn event_bytes(term: vt.Terminal, kind: u32, keysym: u32, mods_bits: u32,

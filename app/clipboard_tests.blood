@@ -1,0 +1,23 @@
+/// Clipboard card regression: the selection targets and bounds that Bitty
+/// exposes stay pinned to the desktop Kitty policy without an X11 connection.
+namespace bitty
+
+test "primary and clipboard are separate targets" {
+    assert CLIP_PRIMARY == 1i32
+    assert CLIP_CLIPBOARD == 2i32
+    assert COPY_ON_SELECT_TARGET == CLIP_PRIMARY
+    assert COPY_KEY_TARGET == (CLIP_PRIMARY | CLIP_CLIPBOARD)
+}
+
+test "clipboard transfers are bounded and time limited" {
+    assert CLIP_TIMEOUT_MS == 250u32
+    assert CLIP_MAX_BYTES == 4096u64
+}
+
+test "history owns the clipboard handle and fails closed without one" {
+    let h: History = History.create(0u64)
+    provide { native.Clipboard } {
+        assert h.paste(CLIP_PRIMARY).len == 0u64
+        assert h.paste(CLIP_CLIPBOARD).len == 0u64
+    }
+}

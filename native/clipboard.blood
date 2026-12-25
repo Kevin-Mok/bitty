@@ -1,0 +1,13 @@
+/// Blood bindings for Bitty's X11 selection owner. The C implementation and
+/// link inputs live in `native/clipboard.c` and `native/package.blood`.
+namespace native
+
+/// Opaque clipboard handle: 0 means no live display connection.
+pub extern service Clipboard {
+    fn open() -> u64 = "bitty_clipboard_open"
+    fn own(handle: u64, which: i32, text: [u8]) -> i32 = "bitty_clipboard_own"
+    fn pump(handle: u64, timeout_ms: u32) -> i32 = "bitty_clipboard_pump"
+    fn read(handle: u64, which: i32, mut out: [u8], timeout_ms: u32) -> i64 = "bitty_clipboard_read"
+    fn owned(handle: u64, which: i32) -> i32 = "bitty_clipboard_owned"
+    fn close(handle: u64) -> i32 = "bitty_clipboard_close"
+}

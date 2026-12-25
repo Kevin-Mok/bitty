@@ -225,7 +225,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] renderer
 - [x] input
 - [x] appearance
-- [ ] history
+- [x] history
 - [ ] fibonacci
 - [ ] tmux
 - [ ] graphics
@@ -441,9 +441,51 @@ Accepted risks:
 - Only ASCII text, accented Latin and Nerd Font glyphs were exercised; wide CJK fallback and colour emoji stay previous-card gaps.
 - `tests/appearance_check.py` parses the owner's Kitty files, so it is a desktop acceptance check; a fresh checkout without that configuration exits 2 as usage rather than claiming a pass.
 
+
+### History card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19, Fish 3.7.0, Python Xlib and a private `xvfb-run -a` display. The owner's desktop was never targeted; every input injection was an `XSendEvent` to Bitty's own window.
+
+- RED (unit): `env -u DISPLAY blood test` refused with `refused=1` and `unbound_name` for the new symbols before `app/history.blood`, `app/clipboard.blood` and `host_action` existed (e.g. `host_action` at `app/input_tests.blood:188`, `HISTORY_OK` at `app/history_tests.blood:145`).
+- RED (acceptance): `xvfb-run -a --server-args="-screen 0 1280x800x24" env BITTY_BENCH_PRIVATE_X=1 python3 tests/history_check.py --plain` exited 3 against the appearance-card binary with `[fail] scrollback top shows 0 marker pixels, want >= 200`.
+- Checks: `env -u DISPLAY blood check` exited 0; `env -u DISPLAY blood test` exited 0 with `picked=49 passed=49 failed=0 refused=0`; `env -u DISPLAY blood lint` exited 0 with `0 lint findings`; `scripts/vendor --check` exited 0 with the pinned pty/vt/ui.tokens digests.
+- Build and smoke: `env -u DISPLAY scripts/build --check --json` exited 0 with `"ok":true`, silent 0-byte stdout/stderr and exit 0.
+- Acceptance: `xvfb-run -a --server-args="-screen 0 1280x800x24" env BITTY_BENCH_PRIVATE_X=1 python3 tests/history_check.py --plain --json` exited 0 with `"ok":true` against the deterministic 100-line shell.
+  * Scrollback: 8x `Shift+PageUp` walked to the oldest row and painted 4,155 pywal `\x1b[41m` marker pixels at the top band (0 before); `Ctrl+Shift+End` returned to the live bottom and left 0.
+  * Scrollbar: the Kitty-shaped 9 px translucent pill moved from the bottom band (844 handle pixels) to the top band (844/0) with scrollback, and only the handle is painted (track opacity 0). Dragging the thumb to the top painted the marker (4,155) and dragging back left 0.
+  * Selection: a drag over `HISTORY-BOTTOM` painted 5,001 white selection pixels (0 before) and a separate X11 client read PRIMARY as exactly `HISTORY-BOTTOM`.
+  * Copy: `Ctrl+Shift+C` published both selections; independent PRIMARY and CLIPBOARD conversions each returned `HISTORY-BOTTOM`.
+  * Paste: middle click delivered `\x1b[200~HISTORY-BOTTOM\x1b[201~` to the shell; a foreign `xclip -selection clipboard -loops 1` owner then supplied the text for `Ctrl+Shift+V` as `\x1b[200~bitty-clipboard-paste\x1b[201~`.
+  * Exit: `WM_DELETE_WINDOW` reached the session, Bitty exited 0, the shell child was reaped and no window remained.
+- Non-vacuity, scratch builds under `/tmp/opencode` rebuilt from the final tree:
+  * key scroll bindings disabled -> `[fail] scrollback top shows 0 marker pixels`, exit 3.
+  * `BeginSelection` ignored -> `[fail] selection painted 0 white pixels`, exit 3.
+  * `History.copy_key` forced false -> `[fail] CLIPBOARD after copy None`, exit 3.
+- Guards: `DISPLAY=:1 python3 tests/history_check.py` and bare `xvfb-run -a` without `BITTY_BENCH_PRIVATE_X=1` each exited 4 with `refusing:`; a missing binary exited 2.
+- Regressions: `tests/window_check.py`, `tests/render_check.py`, `tests/session_check.py`, `tests/input_check.py` and `tests/appearance_check.py` each exited 0; `scripts/bench --xvfb --self-check` exited 0 with `13 passed`. Repeating the input check exposed a pre-existing harness bug: `type_text` sent `_` without ShiftMask, so a temporary path containing `_` was mistyped (the same failure reproduced against the pre-history binary). `tests/input_check.py` now sends shifted symbols with ShiftMask, waits for a painted Fish prompt before typing, and retypes `exit` once if a cold display drops it; 12 consecutive runs passed.
+
+Implementation notes and deviations:
+
+- Declared integration edits beyond the card's four owned paths: `app/main.blood` (provide the clipboard service), `app/render.blood` (history terminal, selection highlight, scrollbar painting), `app/theme.blood` and `app/theme_tests.blood` (Kitty selection colours), `app/session.blood` and `app/session_tests.blood` (event routing and the new `SESSION_CLIPBOARD_FAILED` stage), `native/package.blood`, `native/clipboard.h` and `native/clipboard.blood`, `tests/input_check.py` (shifted-symbol and readiness hardening), plus `tests/history_check.py` and `tests/history_shell.py`.
+- `app/history.blood` owns the model: 500,000-line lazy scrollback through `vt.Config`, absolute-row math, char/word/line click granularity, inclusive highlight spans, drag state, copy-on-select, typing-scrolls-to-bottom and the Kitty-shaped scrollbar (`scrollbar_width 0.6` cells, `scrollbar_min_handle_height 2`, `scrollbar_handle_opacity 0.7`, track opacity 0). The vendored VT already provided scroll, selection extraction and eviction, so no upstream source changed.
+- `app/clipboard.blood` pins `copy_on_select primary`, the `write-clipboard write-primary` copy target, a 250 ms read timeout and 4,096-byte reads. `native/clipboard.c` opens its own X connection with a 1x1 InputOnly owner window, serves TARGETS/UTF8_STRING/TEXT/TIMESTAMP for a bounded 64 KiB copy, and reads a foreign owner with one conversion.
+- `app/input.blood` now returns a `HostAction` for shift+PageUp/PageDown, Ctrl+Shift+End, Ctrl+Shift+C/V, wheel scrolling, selection and middle-click paste; only `.Send` events reach the PTY, and application mouse tracking keeps its reports.
+- The selection highlight uses the theme's `#ffffff` background and `#000000` text, and moves the scrollbar pill by erasing its previous rectangle and repainting the covered rows, including the partial row below the grid.
+- The scrollbar pill's rounded caps are a five-row approximation, hover widening (`scrollbar_hover_width 1.2`), track hover opacity and scrollbar hover hitbox tests are not implemented.
+
+Accepted risks:
+
+- The README still describes the bootstrap card; `README.md` belongs to the `delivery` card.
+- Clipboard transfers use ordinary properties only: INCR (very large selections), `COMPOUND_TEXT`, multi-format negotiation and clipboard history are not implemented, and text is truncated at 64 KiB on writes and 4 KiB on reads.
+- A paste from a foreign owner blocks the session loop for up to 250 ms; Bitty's own selections are served from memory. Selection requests are pumped once per loop tick (~10 ms), so an external fetch can wait one tick.
+- Selection, middle-click paste and scrollbar dragging are disabled while an application enables mouse tracking; Shift+wheel still scrolls. Kitty's full precedence and tmux forwarding belong to the `tmux` card.
+- Word/line highlight spans approximate Kitty's extraction at the endpoint rows; `selected_text()` remains the exact VT extraction.
+- Keyboard copy clears the selection after a successful copy, and selecting always overwrites PRIMARY; there is no separate CLIPBOARD-only selection mode.
+- Automated checks read Xvfb pre-composite pixels and a 96 dpi display; real-desktop transparency, picom blending and multi-monitor scrollbar placement remain manual owner checks.
+
 ### Review notes
 
-Next, implement the `history` card: scrollback, selection, primary clipboard, copy and paste, keeping the appearance theme and the input card's measured metrics and reply path intact. Session integration replaced the shell card's approximate 8x16 PTY grid with `grid_for_metrics`; real keyboard, mouse, focus and bracketed paste now render through `bitty.View`.
+Next, implement the `fibonacci` card: deterministic golden-ratio tiling, focus, rename, reorder and close, keeping the history card's scrollback, selection, clipboard, scrollbar and the measured host actions intact. Session integration replaced the shell card's approximate 8x16 PTY grid with `grid_for_metrics`; real keyboard, mouse, focus and bracketed paste now render through `bitty.View`.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 

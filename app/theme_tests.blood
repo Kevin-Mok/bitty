@@ -66,3 +66,13 @@ test "opacity resolves to the Kitty 70 percent alpha" {
     assert alpha_byte(OPACITY_PERCENT) == 179u8
     assert OPACITY_PERCENT == 70u8
 }
+
+test "selection colours match Kitty white on black" {
+    let t: Theme = desktop_theme()
+    assert t.selection_fg == vt.Rgb.new(0x00u8, 0x00u8, 0x00u8)
+    assert t.selection_bg == vt.Rgb.new(0xFFu8, 0xFFu8, 0xFFu8)
+    assert SELECTION_FG_R == 0x00u8
+    assert SELECTION_BG_R == 0xFFu8
+    assert SELECTION_BG_G == 0xFFu8
+    assert SELECTION_BG_B == 0xFFu8
+}

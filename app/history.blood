@@ -1,0 +1,443 @@
+/// History card: lazy 500,000-line scrollback, mouse selection with
+/// char/word/line granularity, selection highlight spans, copy-on-select to
+/// PRIMARY, Ctrl+Shift+C copy and middle-click/Ctrl+Shift+V paste. The model is
+/// pure over `vt.Terminal`, so it can be tested without X11 or Xft; `session`
+/// owns the event pump and the PTY writes.
+namespace bitty
+
+/// The desktop Kitty `scrollback_lines 500000` target. Pages allocate lazily,
+/// so this is a ceiling rather than an upfront allocation.
+pub const HISTORY_SCROLLBACK_LINES: u64 = 500_000u64
+
+/// Kitty's wheel notch scroll distance.
+pub const HISTORY_WHEEL_LINES: i64 = 3i64
+
+/// Two clicks within this window count as a double click.
+pub const HISTORY_CLICK_WINDOW_NS: u64 = 300_000_000u64
+
+pub const HISTORY_OK: u8 = 0u8
+pub const HISTORY_CLIPBOARD_FAILED: u8 = 1u8
+pub const HISTORY_PASTE_FAILED: u8 = 2u8
+
+/// 0-based viewport cell.
+@derive(Copy, Eq)
+pub struct CellPoint {
+    row: u64,
+    col: u64,
+}
+
+/// The history terminal: the desktop scrollback target, not the emulator's
+/// 10,000-line default.
+pub fn history_terminal(rows: u64, cols: u64) -> vt.Terminal {
+    let config: vt.Config = vt.Config {
+        size: vt.GridSize.new(rows, cols),
+        scrollback: vt.Scrollback.Lines(HISTORY_SCROLLBACK_LINES),
+        color_scheme: .Dark,
+    }
+    vt.Terminal.with_config(config)
+}
+
+/// Top absolute row shown by the current viewport (`0` = oldest retained row).
+pub fn viewport_base(sb: u64, offset: u64) -> u64 {
+    if offset >= sb { 0u64 } else { sb - offset }
+}
+
+/// A visible viewport row as an absolute `PageList` row.
+pub fn abs_row(sb: u64, offset: u64, row: u64) -> u64 {
+    viewport_base(sb, offset) + row
+}
+
+/// Window pixels to a clamped viewport cell; degenerate metrics yield cell 0.
+pub fn cell_at(x: i32, y: i32, cell_w: u32, cell_h: u32, rows: u64, cols: u64) -> CellPoint {
+    if cell_w == 0u32 || cell_h == 0u32 || rows == 0u64 || cols == 0u64 {
+        return CellPoint { row: 0u64, col: 0u64 }
+    }
+    let px: u32 = if x < 0i32 { 0u32 } else { x.to_u32() }
+    let py: u32 = if y < 0i32 { 0u32 } else { y.to_u32() }
+    let max_row: u64 = rows - 1u64
+    let max_col: u64 = cols - 1u64
+    let row: u64 = (py / cell_h).to_u64()
+    let col: u64 = (px / cell_w).to_u64()
+    CellPoint {
+        row: if row > max_row { max_row } else { row },
+        col: if col > max_col { max_col } else { col },
+    }
+}
+
+/// Click count to selection granularity: 1 char, 2 word, 3+ line.
+pub fn click_kind(clicks: u8) -> vt.SelectionKind {
+    if clicks == 1u8 {
+        .Char
+    } else if clicks == 2u8 {
+        .Word
+    } else {
+        .Line
+    }
+}
+
+/// One cell read from an absolute row, whether scrolled back or visible.
+priv fn cell_at_abs(term: vt.Terminal, abs: u64, col: u64) -> vt.Cell {
+    let sb: u64 = term.scrollback_len()
+    let base: u64 = viewport_base(sb, term.viewport_offset())
+    if abs < base {
+        return term.scrollback_cell(abs, col)
+    }
+    term.cell(abs - base, col)
+}
+
+/// 0 empty/space/control, 1 word, 2 other printable punctuation.
+priv fn cell_class(cell: vt.Cell) -> u8 {
+    match cell.content() {
+        .Scalar(cp) => {
+            if cp == 0x20u32 || cp < 0x21u32 {
+                0u8
+            } else if (cp >= 0x30u32 && cp <= 0x39u32)
+                || (cp >= 0x41u32 && cp <= 0x5Au32)
+                || (cp >= 0x61u32 && cp <= 0x7Au32)
+                || cp == 0x5Fu32
+                || cp >= 0x80u32 {
+                1u8
+            } else {
+                2u8
+            }
+        },
+        .Grapheme(_) => 1u8,
+        _ => 0u8,
+    }
+}
+
+/// Expand a column to its contiguous same-class run, clamped to the row.
+priv fn word_run(term: vt.Terminal, abs: u64, col: u64, cols: u64) -> (u64, u64) {
+    let last: u64 = cols - 1u64
+    if col > last {
+        return (last, last)
+    }
+    let class: u8 = cell_class(cell_at_abs(term, abs, col))
+    if class == 0u8 {
+        return (col, col)
+    }
+    let left: u64 = col
+    while left > 0u64 && cell_class(cell_at_abs(term, abs, left - 1u64)) == class {
+        left -= 1u64
+    }
+    let right: u64 = col
+    while right < last && cell_class(cell_at_abs(term, abs, right + 1u64)) == class {
+        right += 1u64
+    }
+    (left, right)
+}
+
+/// The inclusive highlight span covered by the active selection on `abs`.
+/// Word spans use the contiguous class run at each endpoint; line spans fill
+/// whole rows; block spans share one rectangle on every covered row.
+pub fn selection_span(term: vt.Terminal, abs: u64, cols: u64) -> Option<(u64, u64)> {
+    if cols == 0u64 {
+        return .None
+    }
+    let sel: vt.Selection = match term.selection() {
+        .Some(sel) => sel,
+        .None => return .None,
+    }
+    let (start, end) = sel.ordered()
+    if abs < start.abs_row || abs > end.abs_row {
+        return .None
+    }
+    let last: u64 = cols - 1u64
+    match sel.kind {
+        .Block => {
+            let lo: u64 = if start.col < end.col { start.col } else { end.col }
+            let hi: u64 = if start.col > end.col { start.col } else { end.col }
+            .Some((lo, if hi > last { last } else { hi }))
+        },
+        .Line => .Some((0u64, last)),
+        .Word => {
+            let (start_left, _) = word_run(term, start.abs_row, start.col, cols)
+            let (_, end_right) = word_run(term, end.abs_row, end.col, cols)
+            let lo: u64 = if abs == start.abs_row { start_left } else { 0u64 }
+            let hi_raw: u64 = if abs == end.abs_row { end_right } else { last }
+            let hi: u64 = if hi_raw > last { last } else { hi_raw }
+            let lo2: u64 = if lo > hi { 0u64 } else { lo }
+            .Some((lo2, hi))
+        },
+        .Char => {
+            if start.abs_row == end.abs_row {
+                .Some((start.col, if end.col > last { last } else { end.col }))
+            } else if abs == start.abs_row {
+                .Some((start.col, last))
+            } else if abs == end.abs_row {
+                .Some((0u64, if end.col > last { last } else { end.col }))
+            } else {
+                .Some((0u64, last))
+            }
+        },
+    }
+}
+
+/// Per-session history state: the clipboard handle, drag selection and the
+/// last click that turns into a double or triple click.
+pub struct History {
+    clipboard: u64,
+    active: bool,
+    anchor: vt.AbsPoint,
+    focus: vt.AbsPoint,
+    kind: vt.SelectionKind,
+    clicks: u8,
+    click_row: u64,
+    click_col: u64,
+    click_ns: u64,
+    grabbing: bool,
+    grab_center: i32,
+}
+
+pub fn History.create(clipboard: u64) -> History {
+    History {
+        clipboard,
+        active: false,
+        anchor: vt.AbsPoint.new(0u64, 0u64),
+        focus: vt.AbsPoint.new(0u64, 0u64),
+        kind: .Char,
+        clicks: 0u8,
+        click_row: 0u64,
+        click_col: 0u64,
+        click_ns: 0u64,
+        grabbing: false,
+        grab_center: 0i32,
+    }
+}
+
+/// Begin a drag at `point`; repeated clicks on the same cell upgrade the
+/// granularity. A plain click clears any existing selection.
+pub fn History.begin(mut h: History, mut term: vt.Terminal, point: CellPoint, now_ns: u64) -> bool {
+    let same: bool = h.click_ns != 0u64
+        && now_ns - h.click_ns <= HISTORY_CLICK_WINDOW_NS
+        && point.row == h.click_row
+        && point.col == h.click_col
+    if same {
+        h.clicks = if h.clicks >= 3u8 { 1u8 } else { h.clicks + 1u8 }
+    } else {
+        h.clicks = 1u8
+    }
+    h.click_row = point.row
+    h.click_col = point.col
+    h.click_ns = now_ns
+    h.kind = click_kind(h.clicks)
+    let sb: u64 = term.scrollback_len()
+    let offset: u64 = term.viewport_offset()
+    let abs: u64 = abs_row(sb, offset, point.row)
+    h.anchor = vt.AbsPoint.new(abs, point.col)
+    h.focus = vt.AbsPoint.new(abs, point.col)
+    h.active = true
+    if h.clicks == 1u8 {
+        term.clear_selection()
+        return true
+    }
+    term.set_selection(vt.Selection {
+        anchor: h.anchor,
+        focus: h.focus,
+        kind: h.kind,
+    })
+    true
+}
+
+/// Extend the drag to `point`; the first move is what creates a selection.
+pub fn History.extend(mut h: History, mut term: vt.Terminal, point: CellPoint) -> bool {
+    if !h.active {
+        return false
+    }
+    let sb: u64 = term.scrollback_len()
+    let offset: u64 = term.viewport_offset()
+    let abs: u64 = abs_row(sb, offset, point.row)
+    if abs == h.focus.abs_row && point.col == h.focus.col {
+        return false
+    }
+    h.focus = vt.AbsPoint.new(abs, point.col)
+    term.set_selection(vt.Selection {
+        anchor: h.anchor,
+        focus: h.focus,
+        kind: h.kind,
+    })
+    true
+}
+
+/// Finish the drag and copy the selected text to PRIMARY (`copy_on_select
+/// primary`). Selection text stays visible; `copy_key` clears it later.
+pub fn History.finish(mut h: History, term: vt.Terminal) -> bool needs { native.Clipboard } {
+    if !h.active {
+        return false
+    }
+    h.active = false
+    let text: str = term.selected_text()
+    if text.len == 0u64 {
+        return true
+    }
+    let _ = clipboard_own(h.clipboard, COPY_ON_SELECT_TARGET, text)
+    true
+}
+
+/// Ctrl+Shift+C: publish the selection to PRIMARY and CLIPBOARD, then clear it.
+pub fn History.copy_key(h: History, mut term: vt.Terminal) -> bool needs { native.Clipboard } {
+    let text: str = term.selected_text()
+    if text.len == 0u64 {
+        return false
+    }
+    let ok: bool = clipboard_own(h.clipboard, COPY_KEY_TARGET, text)
+    if ok {
+        term.clear_selection()
+    }
+    ok
+}
+
+/// Read `which` for a paste; empty when nothing owns it.
+pub fn History.paste(h: History, which: i32) -> str needs { native.Clipboard } {
+    clipboard_read(h.clipboard, which)
+}
+
+/// Serve selection requests without blocking.
+pub fn History.pump(h: History) -> bool needs { native.Clipboard } {
+    clipboard_pump(h.clipboard)
+}
+
+/// Typing while scrolled back returns to the live bottom, like Kitty.
+pub fn key_input_scrolls_back(mut term: vt.Terminal) -> bool {
+    if term.viewport_offset() == 0u64 {
+        return false
+    }
+    term.scroll(vt.ScrollTarget.Bottom)
+    true
+}
+
+/// Apply a scroll command; returns whether the viewport moved.
+pub fn scroll_history(mut term: vt.Terminal, target: vt.ScrollTarget) -> bool {
+    let before: u64 = term.viewport_offset()
+    term.scroll(target)
+    term.viewport_offset() != before
+}
+
+/// Kitty `scrollbar_width 0.6` in cells, with a minimum of three pixels.
+pub const SCROLLBAR_WIDTH_NUM: u64 = 6u64
+pub const SCROLLBAR_WIDTH_DEN: u64 = 10u64
+
+/// Kitty `scrollbar_min_handle_height 2` in cells.
+pub const SCROLLBAR_MIN_HANDLE_CELLS: u64 = 2u64
+
+/// Kitty `scrollbar_handle_opacity 0.7` as an 8-bit alpha.
+pub const SCROLLBAR_ALPHA: u8 = 179u8
+
+/// Live scrollbar geometry: a pill at the right edge whose height is
+/// proportional to the visible fraction and whose position follows the offset.
+@derive(Copy, Eq)
+pub struct Scrollbar {
+    width_px: u32,
+    handle_h: u32,
+    handle_y: u32,
+    slack: u32,
+}
+
+/// Compute the scrollbar for the current viewport. `.None` when there is no
+/// scrollback (the desktop config is `scrollbar always`, so a handle is shown
+/// whenever history exists).
+pub fn scrollbar_for(sb: u64, offset: u64, rows: u64, height: u32,
+                     cell_w: u32, cell_h: u32) -> Option<Scrollbar> {
+    if sb == 0u64 || rows == 0u64 || height == 0u32 || cell_w == 0u32 || cell_h == 0u32 {
+        return .None
+    }
+    let raw_width: u64 = (cell_w.to_u64() * SCROLLBAR_WIDTH_NUM) / SCROLLBAR_WIDTH_DEN
+    let width_px: u32 = if raw_width < 3u64 { 3u32 } else { raw_width.to_u32() }
+    let total: u64 = sb + rows
+    let handle_h: u32 = ((height.to_u64() * rows) / total).to_u32()
+    let minimum: u32 = (cell_h.to_u64() * SCROLLBAR_MIN_HANDLE_CELLS).to_u32()
+    if handle_h < minimum {
+        handle_h = minimum
+    }
+    if handle_h > height {
+        handle_h = height
+    }
+    let slack: u32 = height - handle_h
+    let fraction: u64 = if offset >= sb { 0u64 } else { sb - offset }
+    let handle_y: u32 = if slack == 0u32 || sb == 0u64 {
+        0u32
+    } else {
+        (((slack.to_u64() * fraction) + sb / 2u64) / sb).to_u32()
+    }
+    .Some(Scrollbar { width_px, handle_h, handle_y, slack })
+}
+
+pub fn Scrollbar.width(b: Scrollbar) -> u32 {
+    b.width_px
+}
+
+pub fn Scrollbar.height(b: Scrollbar) -> u32 {
+    b.handle_h
+}
+
+pub fn Scrollbar.y(b: Scrollbar) -> u32 {
+    b.handle_y
+}
+
+pub fn Scrollbar.slack(b: Scrollbar) -> u32 {
+    b.slack
+}
+
+/// True when the pixel column is inside the scrollbar's generous hitbox
+/// (Kitty `scrollbar_hitbox_expansion 0.4`, so twice the painted width here).
+pub fn Scrollbar.hit(b: Scrollbar, x: i32, width: u32) -> bool {
+    if x < 0i32 {
+        return false
+    }
+    let hitbox: u32 = b.width_px * 2u32
+    let from: u32 = if width > hitbox { width - hitbox } else { 0u32 }
+    x.to_u32() >= from
+}
+
+/// Vertical thumb press offset, so dragging keeps the grab point stable.
+pub fn History.begin_scrollbar(mut h: History, y: i32, bar: Scrollbar) -> bool {
+    if y < 0i32 {
+        return false
+    }
+    h.grabbing = true
+    h.grab_center = y - bar.handle_y.to_i32()
+    true
+}
+
+/// Map the pointer to a new offset and scroll there; returns whether it moved.
+pub fn History.drag_scrollbar(mut h: History, mut term: vt.Terminal, y: i32,
+                              bar: Scrollbar) -> bool {
+    if !h.grabbing {
+        return false
+    }
+    let sb: u64 = term.scrollback_len()
+    let slack: u32 = Scrollbar.slack(bar)
+    if sb == 0u64 || slack == 0u32 {
+        return false
+    }
+    let want_y: i32 = y - h.grab_center
+    if want_y < 0i32 {
+        want_y = 0i32
+    }
+    let limit: i32 = slack.to_i32()
+    if want_y > limit {
+        want_y = limit
+    }
+    let from_top: u64 = (want_y.to_u64() * sb + slack.to_u64() / 2u64) / slack.to_u64()
+    let desired: u64 = if from_top >= sb { 0u64 } else { sb - from_top }
+    let current: u64 = term.viewport_offset()
+    let dense: i64 = desired.to_i64()
+    let cur: i64 = current.to_i64()
+    if dense != cur {
+        term.scroll(vt.ScrollTarget.Delta(dense - cur))
+        return true
+    }
+    false
+}
+
+pub fn History.end_scrollbar(mut h: History) -> bool {
+    if !h.grabbing {
+        return false
+    }
+    h.grabbing = false
+    true
+}
+
+pub fn History.scrollbar_grabbing(h: History) -> bool {
+    h.grabbing
+}

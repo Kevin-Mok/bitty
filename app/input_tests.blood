@@ -183,3 +183,40 @@ test "input status codes and kinds stay stable" {
     assert INPUT_MOTION == 4u32
     assert INPUT_FOCUS == 5u32
 }
+
+test "history keys become host actions instead of PTY bytes" {
+    assert host_action(INPUT_KEY, 0xFF55u32, MOD_SHIFT, 0u32, false) is HostAction.Scroll(vt.ScrollTarget.PageUp)
+    assert host_action(INPUT_KEY, 0xFF56u32, MOD_SHIFT, 0u32, false) is HostAction.Scroll(vt.ScrollTarget.PageDown)
+    assert host_action(INPUT_KEY, 0xFF57u32, MOD_CTRL | MOD_SHIFT, 0u32, false) is HostAction.Scroll(vt.ScrollTarget.Bottom)
+    assert host_action(INPUT_KEY, 0x0063u32, MOD_CTRL | MOD_SHIFT, 0u32, false) is HostAction.Copy
+    assert host_action(INPUT_KEY, 0x0043u32, MOD_CTRL | MOD_SHIFT, 0u32, false) is HostAction.Copy
+    assert host_action(INPUT_KEY, 0x0076u32, MOD_CTRL | MOD_SHIFT, 0u32, false) is HostAction.PasteClipboard
+    assert host_action(INPUT_KEY, 0x0056u32, MOD_CTRL | MOD_SHIFT, 0u32, false) is HostAction.PasteClipboard
+    assert host_action(INPUT_KEY, 0x0074u32, 0u32, 0u32, false) is HostAction.Send
+    assert host_action(INPUT_KEY, 0x0055u32, MOD_SHIFT, 0u32, false) is HostAction.Send
+}
+
+test "selection wins the mouse only without application tracking" {
+    assert host_action(INPUT_BUTTON, 0u32, 0u32, 1u32, false) is HostAction.BeginSelection
+    assert host_action(INPUT_RELEASE, 0u32, 0u32, 1u32, false) is HostAction.FinishSelection
+    assert host_action(INPUT_MOTION, 0u32, 0u32, 0u32, false) is HostAction.ExtendSelection
+    assert host_action(INPUT_BUTTON, 0u32, 0u32, 1u32, true) is HostAction.Send
+    assert host_action(INPUT_RELEASE, 0u32, 0u32, 1u32, true) is HostAction.Send
+    assert host_action(INPUT_MOTION, 0u32, 0u32, 0u32, true) is HostAction.Send
+}
+
+test "middle click pastes primary only without application tracking" {
+    assert host_action(INPUT_BUTTON, 0u32, 0u32, 2u32, false) is HostAction.PastePrimary
+    assert host_action(INPUT_RELEASE, 0u32, 0u32, 2u32, false) is HostAction.Ignore
+    assert host_action(INPUT_BUTTON, 0u32, 0u32, 2u32, true) is HostAction.Send
+    assert host_action(INPUT_RELEASE, 0u32, 0u32, 2u32, true) is HostAction.Send
+}
+
+test "wheel scrolls history unless an application owns the mouse" {
+    assert host_action(INPUT_BUTTON, 0u32, 0u32, 4u32, false) is HostAction.Scroll(vt.ScrollTarget.Delta(3i64))
+    assert host_action(INPUT_BUTTON, 0u32, 0u32, 5u32, false) is HostAction.Scroll(vt.ScrollTarget.Delta(-3i64))
+    assert host_action(INPUT_RELEASE, 0u32, 0u32, 4u32, false) is HostAction.Ignore
+    assert host_action(INPUT_BUTTON, 0u32, 0u32, 4u32, true) is HostAction.Send
+    assert host_action(INPUT_RELEASE, 0u32, 0u32, 4u32, true) is HostAction.Send
+    assert host_action(INPUT_BUTTON, 0u32, MOD_SHIFT, 4u32, true) is HostAction.Scroll(vt.ScrollTarget.Delta(3i64))
+}

@@ -24,12 +24,21 @@ pub const CURSOR_TEXT_R: u8 = 0x00u8
 pub const CURSOR_TEXT_G: u8 = 0x00u8
 pub const CURSOR_TEXT_B: u8 = 0x00u8
 
-@derive(Copy)
+/// Kitty's `selection_foreground #000000` / `selection_background #ffffff`.
+pub const SELECTION_FG_R: u8 = 0x00u8
+pub const SELECTION_FG_G: u8 = 0x00u8
+pub const SELECTION_FG_B: u8 = 0x00u8
+pub const SELECTION_BG_R: u8 = 0xFFu8
+pub const SELECTION_BG_G: u8 = 0xFFu8
+pub const SELECTION_BG_B: u8 = 0xFFu8
+
 pub struct Theme {
     background: vt.Rgb,
     foreground: vt.Rgb,
     cursor: vt.Rgb,
     cursor_text: vt.Rgb,
+    selection_fg: vt.Rgb,
+    selection_bg: vt.Rgb,
     ansi: [vt.Rgb; 16],
 }
 
@@ -40,6 +49,8 @@ pub const DESKTOP_THEME: Theme = Theme {
     foreground: vt.Rgb { r: FOREGROUND_R, g: FOREGROUND_G, b: FOREGROUND_B },
     cursor: vt.Rgb { r: CURSOR_R, g: CURSOR_G, b: CURSOR_B },
     cursor_text: vt.Rgb { r: CURSOR_TEXT_R, g: CURSOR_TEXT_G, b: CURSOR_TEXT_B },
+    selection_fg: vt.Rgb { r: SELECTION_FG_R, g: SELECTION_FG_G, b: SELECTION_FG_B },
+    selection_bg: vt.Rgb { r: SELECTION_BG_R, g: SELECTION_BG_G, b: SELECTION_BG_B },
     ansi: [
         vt.Rgb { r: 0x96u8, g: 0x98u8, b: 0x9Du8 },
         vt.Rgb { r: 0xA6u8, g: 0x3Du8, b: 0x94u8 },

@@ -12,6 +12,7 @@ pub const SESSION_WINDOW_FAILED: u8 = 2u8
 pub const SESSION_IO_FAILED: u8 = 3u8
 pub const SESSION_CLOSE_FAILED: u8 = 4u8
 pub const SESSION_RENDER_FAILED: u8 = 5u8
+pub const SESSION_CLIPBOARD_FAILED: u8 = 6u8
 
 /// The session a demo run starts. `program` defaults to the plan's Fish shell;
 /// tests pin it, and `main` may override the program through `BITTY_SHELL`.
@@ -90,34 +91,135 @@ priv fn feed_stdin(mut p: pty.Pty) -> bool needs { pty.PtySys, std.os.Libc } {
     }
 }
 
-/// Drain the window's queued X11 input events and encode them for the PTY.
-/// At most 64 events per pump so a paste storm cannot starve shell output.
-priv fn route_input(mut p: pty.Pty, view: View, handle: u64) -> bool
-    needs { native.X11, pty.PtySys, std.os.Libc } {
+/// Drain the window's queued X11 input events. At most 64 events per pump so a
+/// paste storm cannot starve shell output. Host actions (scrollback, selection,
+/// copy, paste) stay in Bitty; only `.Send` events reach the PTY. Returns -1 on
+/// a PTY failure, 1 when the host changed and needs a repaint, 0 otherwise.
+priv fn route_input(mut p: pty.Pty, mut v: View, mut h: History, handle: u64) -> i32
+    needs { native.X11, native.Clipboard, pty.PtySys, std.os.Libc } {
     let n: u64 = 0u64
+    let changed: bool = false
+    let tracking: bool = match v.term.modes().mouse_tracking {
+        .None => false,
+        _ => true,
+    }
     while n < 64u64 {
         let kind: i32 = native.X11.input_next(handle)
         if kind == 0i32 {
             break
         }
-        let encoded: std.bytes.Bytes = event_bytes(
-            view.term,
-            kind.to_u32(),
-            native.X11.input_keysym(handle),
-            native.X11.input_mods(handle),
-            native.X11.input_button(handle),
-            native.X11.input_x(handle),
-            native.X11.input_y(handle),
-            native.X11.input_state(handle),
-            view.surface.cell_w,
-            view.surface.cell_h,
-        )
-        if !write_pty(mut p, encoded) {
-            return false
+        let keysym: u32 = native.X11.input_keysym(handle)
+        let mods: u32 = native.X11.input_mods(handle)
+        let button: u32 = native.X11.input_button(handle)
+        let x: i32 = native.X11.input_x(handle)
+        let y: i32 = native.X11.input_y(handle)
+        let bar: Option<Scrollbar> = scrollbar_for(v.term.scrollback_len(),
+            v.term.viewport_offset(), v.surface.rows, v.surface.height,
+            v.surface.cell_w, v.surface.cell_h)
+        let skip: bool = false
+        if !tracking {
+            if kind.to_u32() == INPUT_BUTTON && button == 1u32 {
+                match bar {
+                    .Some(b) => if b.hit(x, v.surface.width) {
+                        if h.begin_scrollbar(y, b) {
+                            changed = true
+                        }
+                        skip = true
+                    },
+                    .None => {},
+                }
+            } else if kind.to_u32() == INPUT_MOTION && h.scrollbar_grabbing() {
+                match bar {
+                    .Some(b) => {
+                        if h.drag_scrollbar(mut v.term, y, b) {
+                            changed = true
+                        }
+                        skip = true
+                    },
+                    .None => {},
+                }
+            } else if kind.to_u32() == INPUT_RELEASE && button == 1u32
+                && h.scrollbar_grabbing() {
+                let _ = h.end_scrollbar()
+                skip = true
+            }
+        }
+        if skip {
+            n += 1u64
+            continue
+        }
+        let action: HostAction = host_action(kind.to_u32(), keysym, mods, button, tracking)
+        match action {
+            .Send => {
+                let encoded: std.bytes.Bytes = event_bytes(
+                    v.term,
+                    kind.to_u32(),
+                    keysym,
+                    mods,
+                    button,
+                    x,
+                    y,
+                    native.X11.input_state(handle),
+                    v.surface.cell_w,
+                    v.surface.cell_h,
+                )
+                if !write_pty(mut p, encoded) {
+                    return -1i32
+                }
+                if kind.to_u32() == INPUT_KEY && key_input_scrolls_back(mut v.term) {
+                    changed = true
+                }
+            },
+            .Scroll(target) => {
+                if scroll_history(mut v.term, target) {
+                    changed = true
+                }
+            },
+            .BeginSelection => {
+                let point: CellPoint = cell_at(x, y, v.surface.cell_w, v.surface.cell_h,
+                    v.surface.rows, v.surface.cols)
+                if h.begin(mut v.term, point, std.perf.now_ns()) {
+                    changed = true
+                }
+            },
+            .ExtendSelection => {
+                let point: CellPoint = cell_at(x, y, v.surface.cell_w, v.surface.cell_h,
+                    v.surface.rows, v.surface.cols)
+                if h.extend(mut v.term, point) {
+                    changed = true
+                }
+            },
+            .FinishSelection => {
+                let point: CellPoint = cell_at(x, y, v.surface.cell_w, v.surface.cell_h,
+                    v.surface.rows, v.surface.cols)
+                let _ = h.extend(mut v.term, point)
+                let _ = h.finish(v.term)
+                changed = true
+            },
+            .Copy => {
+                if h.copy_key(mut v.term) {
+                    changed = true
+                }
+            },
+            .PastePrimary => {
+                let text: str = h.paste(CLIP_PRIMARY)
+                let pasted: std.bytes.Bytes = v.term.encode_paste(text)
+                if !write_pty(mut p, pasted) {
+                    return -1i32
+                }
+            },
+            .PasteClipboard => {
+                let text: str = h.paste(CLIP_CLIPBOARD)
+                let pasted: std.bytes.Bytes = v.term.encode_paste(text)
+                if !write_pty(mut p, pasted) {
+                    return -1i32
+                }
+            },
+            .Ignore => {},
         }
         n += 1u64
     }
-    true
+    if changed { 1i32 } else { 0i32 }
 }
 
 /// Write every VT protocol reply (CPR, DA, DECRQM, color scheme) to the PTY.
@@ -156,16 +258,18 @@ priv fn resize_session(mut p: pty.Pty, mut view: View, width: u32, height: u32) 
 /// shell exits. Always closes the PTY and reaps the child, then frees the
 /// renderer surface and closes the window. Never returns with a live child.
 priv fn run_session(move p: pty.Pty, surface: Surface, hold_ms: u64,
-                    paste_text: str, paste_ms: u64) -> u8
-    needs { native.X11, native.Renderer, pty.PtySys, std.os.Libc } {
+                    clipboard: u64, paste_text: str, paste_ms: u64) -> u8
+    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc } {
     let handle: u64 = surface.window
     let _ = native.X11.set_autopaint(handle, 0i32)
     let view: View = View.create(surface)
+    let hist: History = History.create(clipboard)
     let (start_rows, painted) = view.render(true)
     let _ = start_rows
     if !painted {
         let failed: pty.ExitStatus = pty.Pty.close(move p)
         let _ = failed
+        let _ = clipboard_close(clipboard)
         let _ = native.X11.set_autopaint(handle, 1i32)
         return SESSION_IO_FAILED
     }
@@ -176,11 +280,16 @@ priv fn run_session(move p: pty.Pty, surface: Surface, hold_ms: u64,
     let running: bool = true
     let pasted: bool = paste_text.len == 0u64 || paste_ms == 0u64
     while running && std.perf.now_ns() < deadline {
+        let forced: bool = false
         let held: i32 = native.X11.hold(handle, 10u32)
         if held == 3i32 {
             break
         }
         if held != 0i32 {
+            outcome = SESSION_IO_FAILED
+            break
+        }
+        if !hist.pump() {
             outcome = SESSION_IO_FAILED
             break
         }
@@ -194,9 +303,13 @@ priv fn run_session(move p: pty.Pty, surface: Surface, hold_ms: u64,
                 break
             }
         }
-        if !route_input(mut p, view, handle) {
+        let routed: i32 = route_input(mut p, mut view, mut hist, handle)
+        if routed < 0i32 {
             outcome = SESSION_IO_FAILED
             break
+        }
+        if routed > 0i32 {
+            forced = true
         }
         if !pasted && std.perf.now_ns() - started >= paste_ms * 1_000_000u64 {
             let pasted_bytes: std.bytes.Bytes = view.term.encode_paste(paste_text)
@@ -236,7 +349,7 @@ priv fn run_session(move p: pty.Pty, surface: Surface, hold_ms: u64,
             break
         }
         if running {
-            let (drawn, painted_frame) = view.render(repaint)
+            let (drawn, painted_frame) = view.render(repaint || forced)
             let _ = drawn
             if !painted_frame {
                 outcome = SESSION_IO_FAILED
@@ -246,9 +359,10 @@ priv fn run_session(move p: pty.Pty, surface: Surface, hold_ms: u64,
     }
     let status: pty.ExitStatus = pty.Pty.close(move p)
     let surface_closed: i32 = native.Renderer.close(view.surface.render)
+    let clipboard_closed: bool = clipboard_close(clipboard)
     let _ = native.X11.set_autopaint(handle, 1i32)
     let closed: i32 = native.X11.close(handle)
-    if surface_closed != 0i32 || closed != 0i32 {
+    if surface_closed != 0i32 || closed != 0i32 || !clipboard_closed {
         return SESSION_CLOSE_FAILED
     }
     if outcome != SESSION_OK {
@@ -264,7 +378,7 @@ priv fn run_session(move p: pty.Pty, surface: Surface, hold_ms: u64,
 /// a PTY sized to the measured grid, and run until `hold_ms` expires or the
 /// shell exits.
 pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
-    needs { native.X11, native.Renderer, pty.PtySys, std.os.Libc } {
+    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc } {
     let spec = default_spec()
     let shell: str = if options.program.len == 0u64 { "fish" } else { options.program }
     let window: u64 = native.X11.create(
@@ -308,6 +422,12 @@ pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
         rows: rows.to_u64(),
         bg_argb: argb(alpha, SURFACE_BG_R, SURFACE_BG_G, SURFACE_BG_B),
     }
+    let clipboard: u64 = clipboard_open()
+    if clipboard == 0u64 {
+        let _ = native.Renderer.close(render)
+        let _ = native.X11.close(window)
+        return SESSION_CLIPBOARD_FAILED
+    }
     let spawned: pty.Pty = try {
         pty.Pty.spawn(
             shell,
@@ -318,10 +438,11 @@ pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
         )?
     } catch {
         std.sys.IoError { .. } => {
+            let _ = clipboard_close(clipboard)
             let _ = native.Renderer.close(render)
             let _ = native.X11.close(window)
             return SESSION_SPAWN_FAILED
         },
     }
-    run_session(move spawned, surface, hold_ms, options.paste_text, options.paste_ms)
+    run_session(move spawned, surface, hold_ms, clipboard, options.paste_text, options.paste_ms)
 }

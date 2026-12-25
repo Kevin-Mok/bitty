@@ -1,0 +1,205 @@
+/// History card regression: scrollback limits, absolute-row math, click
+/// granularity, selection spans and drag state stay deterministic without X11,
+/// Xft or a clipboard connection.
+namespace bitty
+
+test "history targets the lazy 500k line scrollback" {
+    assert HISTORY_SCROLLBACK_LINES == 500_000u64
+    assert HISTORY_WHEEL_LINES == 3i64
+    assert HISTORY_CLICK_WINDOW_NS == 300_000_000u64
+}
+
+test "history terminal keeps offscreen rows and scrolls to them" {
+    let t: vt.Terminal = history_terminal(8u64, 20u64)
+    let i: u64 = 0u64
+    while i < 40u64 {
+        t.feed_str("line\r\n")
+        i += 1u64
+    }
+    assert t.scrollback_len() > 0u64
+    t.scroll(vt.ScrollTarget.Top)
+    assert t.viewport_offset() == t.scrollback_len()
+    assert t.viewport_offset() > 0u64
+    assert t.scrollback_row_text(0u64).len > 0u64
+    t.scroll(vt.ScrollTarget.Bottom)
+    assert t.viewport_offset() == 0u64
+}
+
+test "cell_at converts window pixels to clamped viewport cells" {
+    let origin: CellPoint = cell_at(0i32, 0i32, 16u32, 32u32, 18u64, 60u64)
+    assert origin.row == 0u64
+    assert origin.col == 0u64
+    let edge: CellPoint = cell_at(959i32, 599i32, 16u32, 32u32, 18u64, 60u64)
+    assert edge.row == 17u64
+    assert edge.col == 59u64
+    let negative: CellPoint = cell_at(-5i32, -5i32, 16u32, 32u32, 18u64, 60u64)
+    assert negative.row == 0u64
+    assert negative.col == 0u64
+    let zero: CellPoint = cell_at(40i32, 40i32, 0u32, 0u32, 18u64, 60u64)
+    assert zero.row == 0u64
+    assert zero.col == 0u64
+}
+
+test "abs_row maps a scrolled viewport back to absolute rows" {
+    assert abs_row(10u64, 0u64, 0u64) == 10u64
+    assert abs_row(10u64, 4u64, 0u64) == 6u64
+    assert abs_row(10u64, 2u64, 3u64) == 11u64
+    assert abs_row(10u64, 10u64, 0u64) == 0u64
+    assert abs_row(3u64, 9u64, 2u64) == 2u64
+    assert abs_row(0u64, 0u64, 0u64) == 0u64
+}
+
+test "click count selects char, word or line" {
+    assert click_kind(1u8) is vt.SelectionKind.Char
+    assert click_kind(2u8) is vt.SelectionKind.Word
+    assert click_kind(3u8) is vt.SelectionKind.Line
+    assert click_kind(9u8) is vt.SelectionKind.Line
+}
+
+test "char selection spans stay inside their rows" {
+    let t: vt.Terminal = history_terminal(8u64, 20u64)
+    let i: u64 = 0u64
+    while i < 6u64 {
+        t.feed_str("abcdefghijklmnopqrst\r\n")
+        i += 1u64
+    }
+    t.set_selection(vt.Selection {
+        anchor: vt.AbsPoint.new(0u64, 1u64),
+        focus: vt.AbsPoint.new(2u64, 3u64),
+        kind: .Char,
+    })
+    match selection_span(t, 0u64, 20u64) {
+        .Some((start, end)) => {
+            assert start == 1u64
+            assert end == 19u64
+        },
+        .None => assert false,
+    }
+    match selection_span(t, 1u64, 20u64) {
+        .Some((start, end)) => {
+            assert start == 0u64
+            assert end == 19u64
+        },
+        .None => assert false,
+    }
+    match selection_span(t, 2u64, 20u64) {
+        .Some((start, end)) => {
+            assert start == 0u64
+            assert end == 3u64
+        },
+        .None => assert false,
+    }
+    match selection_span(t, 3u64, 20u64) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+}
+
+test "block selection is a rectangle and line selection fills rows" {
+    let t: vt.Terminal = history_terminal(8u64, 20u64)
+    t.feed_str("abcdefghijklmnopqrst\r\n")
+    t.feed_str("abcdefghijklmnopqrst\r\n")
+    t.feed_str("abcdefghijklmnopqrst\r\n")
+    t.set_selection(vt.Selection {
+        anchor: vt.AbsPoint.new(0u64, 5u64),
+        focus: vt.AbsPoint.new(2u64, 2u64),
+        kind: .Block,
+    })
+    match selection_span(t, 1u64, 20u64) {
+        .Some((start, end)) => {
+            assert start == 2u64
+            assert end == 5u64
+        },
+        .None => assert false,
+    }
+    t.set_selection(vt.Selection {
+        anchor: vt.AbsPoint.new(0u64, 4u64),
+        focus: vt.AbsPoint.new(1u64, 2u64),
+        kind: .Line,
+    })
+    match selection_span(t, 1u64, 20u64) {
+        .Some((start, end)) => {
+            assert start == 0u64
+            assert end == 19u64
+        },
+        .None => assert false,
+    }
+}
+
+test "drag selection anchors, extends and keeps the text" {
+    let t: vt.Terminal = history_terminal(8u64, 20u64)
+    t.feed_str("sel-text\r\n")
+    let h: History = History.create(0u64)
+    assert h.begin(mut t, CellPoint { row: 0u64, col: 0u64 }, 100u64)
+    match t.selection() {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+    h.extend(mut t, CellPoint { row: 0u64, col: 7u64 })
+    match t.selection() {
+        .Some(_) => assert true,
+        .None => assert false,
+    }
+    assert t.selected_text() == "sel-text"
+    provide { native.Clipboard } {
+        assert h.finish(t)
+    }
+    assert t.selected_text() == "sel-text"
+}
+
+test "scrollbar geometry follows the viewport" {
+    let top: Option<Scrollbar> = scrollbar_for(100u64, 100u64, 18u64, 600u32, 16u32, 32u32)
+    match top {
+        .Some(bar) => {
+            assert Scrollbar.width(bar) == 9u32
+            assert Scrollbar.height(bar) >= 64u32
+            assert Scrollbar.y(bar) == 0u32
+            assert bar.hit(950i32, 960u32)
+            assert !bar.hit(100i32, 960u32)
+        },
+        .None => assert false,
+    }
+    let bottom: Option<Scrollbar> = scrollbar_for(100u64, 0u64, 18u64, 600u32, 16u32, 32u32)
+    match bottom {
+        .Some(bar) => {
+            assert Scrollbar.y(bar) == Scrollbar.slack(bar)
+            assert Scrollbar.slack(bar) + Scrollbar.height(bar) == 600u32
+        },
+        .None => assert false,
+    }
+    match scrollbar_for(0u64, 0u64, 18u64, 600u32, 16u32, 32u32) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+}
+
+test "dragging the scrollbar maps the thumb to an offset" {
+    let t: vt.Terminal = history_terminal(8u64, 20u64)
+    let i: u64 = 0u64
+    while i < 40u64 {
+        t.feed_str("line\r\n")
+        i += 1u64
+    }
+    t.scroll(vt.ScrollTarget.Top)
+    let sb: u64 = t.scrollback_len()
+    assert sb > 0u64
+    assert t.viewport_offset() == sb
+    match scrollbar_for(sb, sb, 8u64, 256u32, 16u32, 32u32) {
+        .Some(bar) => {
+            let h: History = History.create(0u64)
+            assert h.begin_scrollbar(10i32, bar)
+            assert h.scrollbar_grabbing()
+            assert h.drag_scrollbar(mut t, 244i32, bar)
+            assert t.viewport_offset() < sb
+            let _ = h.end_scrollbar()
+            assert !h.scrollbar_grabbing()
+        },
+        .None => assert false,
+    }
+}
+
+test "history status codes name every failure stage" {
+    assert HISTORY_OK == 0u8
+    assert HISTORY_CLIPBOARD_FAILED == 1u8
+    assert HISTORY_PASTE_FAILED == 2u8
+}

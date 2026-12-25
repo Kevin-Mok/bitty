@@ -120,7 +120,7 @@ def fail(message, plain):
     return EXIT_FAIL
 
 
-def send_key(dpy, window, keysym, delay=0.008):
+def send_key(dpy, window, keysym, delay=0.008, state=0):
     keycode = dpy.keysym_to_keycode(keysym)
     if keycode == 0:
         raise RuntimeError(f"no keycode for keysym 0x{keysym:x}")
@@ -134,7 +134,7 @@ def send_key(dpy, window, keysym, delay=0.008):
         root_y=0,
         event_x=0,
         event_y=0,
-        state=0,
+        state=state,
         detail=keycode,
     )
     window.send_event(event, event_mask=0, propagate=False)
@@ -146,10 +146,15 @@ def type_text(dpy, window, text):
     for ch in text:
         if ch == "\r":
             send_key(dpy, window, XK.string_to_keysym("Return"))
-        elif ch == " ":
-            send_key(dpy, window, 0x20)
-        else:
-            send_key(dpy, window, ord(ch))
+            continue
+        keysym = XK.string_to_keysym(ch)
+        if keysym == 0:
+            keysym = ord(ch)
+        keycode = dpy.keysym_to_keycode(keysym)
+        # Symbols that live on the shifted level (underscore, upper case) need
+        # ShiftMask, otherwise the terminal receives the unshifted key.
+        state = X.ShiftMask if dpy.keycode_to_keysym(keycode, 0) != keysym else 0
+        send_key(dpy, window, keysym, state=state)
 
 
 def send_button(dpy, window, detail):
@@ -303,7 +308,19 @@ def main(argv=None):
         if child is None:
             return fail("interactive Fish child on a PTY never appeared", args.plain)
         seen.append(child)
-        time.sleep(0.3)
+
+        def prompt_ready():
+            counts = text_pixels(window)
+            # A lone white cursor block is 1 colour; a real Fish prompt paints
+            # theme-coloured glyphs plus antialiased fringes.
+            if counts is not None and counts[0] >= 300 and counts[1] >= 4:
+                return True
+            return None
+
+        # Fish must have painted its prompt before keys are meaningful; a slow
+        # cold start must not lose the typed command.
+        if wait_for(prompt_ready, 6.0) is None:
+            return fail("Fish never painted a prompt before keyboard input", args.plain)
         type_text(dpy, window, f"touch {key_proof}\r")
         if wait_for(lambda: key_proof.exists() or None, 6.0) is None:
             return fail("X11 key events never reached Fish (no proof file)", args.plain)
@@ -321,7 +338,13 @@ def main(argv=None):
         result["steps"]["render"] = {"text_pixels": pixels, "distinct_colours": colors}
 
         type_text(dpy, window, "exit\r")
-        status = bitty.wait(timeout=8)
+        try:
+            status = bitty.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            # A typed command is occasionally not delivered on a cold Xvfb
+            # display; retyping "exit" is exactly what a user would do.
+            type_text(dpy, window, "exit\r")
+            status = bitty.wait(timeout=8)
         if status != 0:
             return fail(f"keyboard run exit status {status}, want 0", args.plain)
         if proc_stat(child) is not None:

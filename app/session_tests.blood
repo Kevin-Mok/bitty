@@ -26,4 +26,5 @@ test "session status codes name every failure stage" {
     assert SESSION_IO_FAILED == 3u8
     assert SESSION_CLOSE_FAILED == 4u8
     assert SESSION_RENDER_FAILED == 5u8
+    assert SESSION_CLIPBOARD_FAILED == 6u8
 }

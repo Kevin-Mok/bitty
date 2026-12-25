@@ -83,10 +83,15 @@ pub struct View {
     prev_row: u64,
     prev_col: u64,
     has_prev: bool,
+    bar_on: bool,
+    bar_x: u32,
+    bar_y: u32,
+    bar_w: u32,
+    bar_h: u32,
 }
 
 pub fn View.create(surface: Surface) -> View {
-    let term: vt.Terminal = vt.Terminal.new(surface.rows, surface.cols)
+    let term: vt.Terminal = history_terminal(surface.rows, surface.cols)
     term.set_palette(palette_for(desktop_theme()))
     View {
         term,
@@ -94,6 +99,11 @@ pub fn View.create(surface: Surface) -> View {
         prev_row: 0u64,
         prev_col: 0u64,
         has_prev: false,
+        bar_on: false,
+        bar_x: 0u32,
+        bar_y: 0u32,
+        bar_w: 0u32,
+        bar_h: 0u32,
     }
 }
 
@@ -131,12 +141,21 @@ priv fn draw_row(v: View, row: u64) -> bool needs { native.Renderer } {
         return false
     }
     let cursor: vt.Cursor = v.term.cursor()
+    let sb: u64 = v.term.scrollback_len()
+    let offset: u64 = v.term.viewport_offset()
+    let abs: u64 = abs_row(sb, offset, row)
+    let sel_span: Option<(u64, u64)> = selection_span(v.term, abs, s.cols)
+    let theme: Theme = desktop_theme()
     let ok: bool = true
     let col: u64 = 0u64
     while col < s.cols {
         let cell: vt.Cell = v.term.cell(row, col)
         let wide_tail: bool = cell.width() is .WideTail
         if !wide_tail {
+            let selected: bool = match sel_span {
+                .Some((lo, hi)) => col >= lo && col <= hi,
+                .None => false,
+            }
             let style: vt.Style = v.term.style_at(row, col)
             let reverse: bool = style.has_attr(vt.ATTR_REVERSE)
             let fg_color: vt.Color = if reverse { style.bg() } else { style.fg() }
@@ -147,7 +166,13 @@ priv fn draw_row(v: View, row: u64) -> bool needs { native.Renderer } {
             let bg: vt.Rgb = color_rgb(bg_color, v.term.palette, bg_target)
             let x: u32 = (col * s.cell_w.to_u64()).to_u32()
             let bg_default: bool = bg_color is .Default
-            if !bg_default {
+            if selected {
+                if native.Renderer.fill(s.render, x, y, s.cell_w, s.cell_h,
+                        argb(0xFFu8, theme.selection_bg.r, theme.selection_bg.g,
+                            theme.selection_bg.b)) != 0i32 {
+                    ok = false
+                }
+            } else if !bg_default {
                 if native.Renderer.fill(s.render, x, y, s.cell_w, s.cell_h,
                         argb(0xFFu8, bg.r, bg.g, bg.b)) != 0i32 {
                     ok = false
@@ -170,14 +195,76 @@ priv fn draw_row(v: View, row: u64) -> bool needs { native.Renderer } {
             } else if !style.has_attr(vt.ATTR_HIDDEN) {
                 let text: str = cell_text(cell, v.term, row, col)
                 if text.len > 0u64 {
+                    let fg_paint: vt.Rgb = if selected { theme.selection_fg } else { fg }
                     if native.Renderer.text(s.render, x, y + s.ascent,
-                            argb(0xFFu8, fg.r, fg.g, fg.b), text) != 0i32 {
+                            argb(0xFFu8, fg_paint.r, fg_paint.g, fg_paint.b), text) != 0i32 {
                         ok = false
                     }
                 }
             }
         }
         col += 1u64
+    }
+    ok
+}
+
+/// Kitty-style scrollbar: a translucent rounded pill at the right edge. Track
+/// opacity is 0 in the desktop config, so only the handle is painted.
+priv fn draw_scrollbar(v: View, bar: Scrollbar) -> bool needs { native.Renderer } {
+    let s: Surface = v.surface
+    let theme: Theme = desktop_theme()
+    let w: u32 = Scrollbar.width(bar)
+    let h: u32 = Scrollbar.height(bar)
+    let bar_x: u32 = s.width - w
+    let bar_y: u32 = Scrollbar.y(bar)
+    let color: u32 = argb(SCROLLBAR_ALPHA, theme.foreground.r, theme.foreground.g,
+        theme.foreground.b)
+    let radius: u32 = if w / 2u32 < h / 2u32 { w / 2u32 } else { h / 2u32 }
+    let cap: u32 = if radius > 5u32 { 5u32 } else { radius }
+    let ok: bool = true
+    if native.Renderer.fill(s.render, bar_x, bar_y + cap, w, h - 2u32 * cap, color) != 0i32 {
+        ok = false
+    }
+    let i: u32 = 0u32
+    while i < cap {
+        let inset: u32 = cap - i
+        if native.Renderer.fill(s.render, bar_x + inset, bar_y + i, w - 2u32 * inset,
+                1u32, color) != 0i32 {
+            ok = false
+        }
+        if native.Renderer.fill(s.render, bar_x + inset, bar_y + h - 1u32 - i,
+                w - 2u32 * inset, 1u32, color) != 0i32 {
+            ok = false
+        }
+        i += 1u32
+    }
+    ok
+}
+
+/// Erase the previous scrollbar pill back to the window background and repaint
+/// the rows it covered, so moving the thumb never leaves a stale strip behind
+/// (including the partial row below the grid).
+priv fn repair_scrollbar(v: View) -> bool needs { native.Renderer } {
+    let s: Surface = v.surface
+    let ok: bool = true
+    if v.bar_w == 0u32 || v.bar_h == 0u32 {
+        return true
+    }
+    if native.Renderer.fill(s.render, s.width - v.bar_w, v.bar_y, v.bar_w, v.bar_h,
+            s.bg_argb) != 0i32 {
+        ok = false
+    }
+    if s.cell_h == 0u32 || s.rows == 0u64 {
+        return ok
+    }
+    let first: u64 = (v.bar_y / s.cell_h).to_u64()
+    let last: u64 = ((v.bar_y + v.bar_h - 1u32) / s.cell_h).to_u64()
+    let r: u64 = first
+    while r <= last && r < s.rows {
+        if !draw_row(v, r) {
+            ok = false
+        }
+        r += 1u64
     }
     ok
 }
@@ -207,6 +294,7 @@ pub fn View.render(mut v: View, force: bool) -> (std.Vec<u64>, bool) needs { nat
     v.prev_row = cursor.row
     v.prev_col = cursor.col
     v.has_prev = true
+    let painted_rows: u64 = rows.len()
     let ok: bool = true
     for r in rows {
         if !draw_row(v, r) {
@@ -214,6 +302,51 @@ pub fn View.render(mut v: View, force: bool) -> (std.Vec<u64>, bool) needs { nat
         }
     }
     v.term.clear_dirty()
+    let bar: Option<Scrollbar> = scrollbar_for(
+        v.term.scrollback_len(),
+        v.term.viewport_offset(),
+        v.surface.rows,
+        v.surface.height,
+        v.surface.cell_w,
+        v.surface.cell_h,
+    )
+    match bar {
+        .Some(b) => {
+            let bar_x: u32 = v.surface.width - Scrollbar.width(b)
+            let bar_y: u32 = Scrollbar.y(b)
+            let bar_w: u32 = Scrollbar.width(b)
+            let bar_h: u32 = Scrollbar.height(b)
+            let moved: bool = !v.bar_on || v.bar_x != bar_x || v.bar_y != bar_y
+                || v.bar_w != bar_w || v.bar_h != bar_h
+            if moved && v.bar_on {
+                if !repair_scrollbar(v) {
+                    ok = false
+                }
+            }
+            if moved || force || painted_rows > 0u64 {
+                if !draw_scrollbar(v, b) {
+                    ok = false
+                }
+            }
+            v.bar_on = true
+            v.bar_x = bar_x
+            v.bar_y = bar_y
+            v.bar_w = bar_w
+            v.bar_h = bar_h
+        },
+        .None => {
+            if v.bar_on {
+                if !repair_scrollbar(v) {
+                    ok = false
+                }
+            }
+            v.bar_on = false
+            v.bar_x = 0u32
+            v.bar_y = 0u32
+            v.bar_w = 0u32
+            v.bar_h = 0u32
+        },
+    }
     if native.Renderer.flush(v.surface.render) != 0i32 {
         ok = false
     }

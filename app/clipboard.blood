@@ -1,0 +1,76 @@
+/// Clipboard card: Bitty's PRIMARY and CLIPBOARD policy over the native X11
+/// selection owner. Selecting copies to PRIMARY (`copy_on_select primary`),
+/// Ctrl+Shift+C copies to both (`clipboard_control write-clipboard
+/// write-primary`), middle click pastes PRIMARY and Ctrl+Shift+V pastes
+/// CLIPBOARD. Transfers are bounded and time limited so a stalled client
+/// cannot freeze the session loop.
+namespace bitty
+
+/// Kitty's `clipboard_control write-clipboard write-primary` targets.
+pub const CLIP_PRIMARY: i32 = 1i32
+pub const CLIP_CLIPBOARD: i32 = 2i32
+
+/// `copy_on_select primary` copies a finished selection to PRIMARY only.
+pub const COPY_ON_SELECT_TARGET: i32 = CLIP_PRIMARY
+
+/// The keyboard copy binding writes both selections, like Kitty.
+pub const COPY_KEY_TARGET: i32 = CLIP_PRIMARY | CLIP_CLIPBOARD
+
+pub const CLIP_TIMEOUT_MS: u32 = 250u32
+pub const CLIP_MAX_BYTES: u64 = 4096u64
+
+/// Open the selection owner's display connection. 0 means clipboard is
+/// unavailable; session startup treats that as a failed stage.
+pub fn clipboard_open() -> u64 needs { native.Clipboard } {
+    native.Clipboard.open()
+}
+
+/// Claim `which` with `text`. Empty text is a no-op because a selection with no
+/// bytes must not clear the previous owner's data.
+pub fn clipboard_own(handle: u64, which: i32, text: str) -> bool needs { native.Clipboard } {
+    if handle == 0u64 || text.len == 0u64 {
+        return false
+    }
+    let rc: i32 = native.Clipboard.own(handle, which, text)
+    rc == 0i32
+}
+
+/// Read `which` as UTF-8 text, truncated to `CLIP_MAX_BYTES`. A timeout, empty
+/// selection or malformed reply yields the empty string.
+pub fn clipboard_read(handle: u64, which: i32) -> str needs { native.Clipboard } {
+    if handle == 0u64 {
+        return ""
+    }
+    let buf: [u8; 4096] = [0; 4096]
+    let n: i64 = native.Clipboard.read(handle, which, mut buf, CLIP_TIMEOUT_MS)
+    if n <= 0i64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(buf[0..n.to_u64()])
+    out.to_str() ?? ""
+}
+
+/// Serve queued selection requests without waiting; the session calls this on
+/// every loop iteration so another client can fetch Bitty's selection.
+pub fn clipboard_pump(handle: u64) -> bool needs { native.Clipboard } {
+    if handle == 0u64 {
+        return true
+    }
+    native.Clipboard.pump(handle, 0u32) >= 0i32
+}
+
+pub fn clipboard_owned(handle: u64, which: i32) -> bool needs { native.Clipboard } {
+    if handle == 0u64 {
+        return false
+    }
+    native.Clipboard.owned(handle, which) != 0i32
+}
+
+/// Release both selections and close the owner connection.
+pub fn clipboard_close(handle: u64) -> bool needs { native.Clipboard } {
+    if handle == 0u64 {
+        return true
+    }
+    native.Clipboard.close(handle) == 0i32
+}
