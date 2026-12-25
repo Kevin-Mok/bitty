@@ -227,7 +227,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] appearance
 - [x] history
 - [x] fibonacci
-- [ ] tmux (implementation committed; acceptance rejected as non-deterministic, see orchestration note below)
+- [x] tmux (re-verified after the concurrency incident; see the re-verification note below)
 - [ ] graphics
 - [ ] banger
 - [ ] profiles
@@ -577,9 +577,20 @@ The worker-reported evidence above is preserved, but the orchestrator did not ac
 - Commands rerun by the orchestrator: `env -u DISPLAY blood test` exit 0 (`picked=75 passed=75`), `blood check` exit 0, `blood lint` exit 0 (0 findings), `scripts/vendor --check` exit 0, `scripts/build --check --json` exit 0, `scripts/bench --xvfb --self-check` exit 0 (13 passed), `tests/fibonacci_check.py` exit 0 and `tests/history_check.py` exit 0. The card's own acceptance is the only failing check.
 - Next action: make the tmux acceptance free of fixed timing assumptions before `graphics`: wait for the tmux command prompt before typing, retry idempotent state-changing keys only after the expected state stays unchanged past a grace period, and provide a quiet-run requirement or per-run load guard. Rerun at least five consecutive passes, then restore the card checkbox.
 
+### Tmux re-verification (accepted 2026-12-25 18:05)
+
+The rejection above is superseded, not deleted. Its failures coincided with concurrent worker/orchestrator processes in this checkout (extra `handoff-sa` runs at 16:26:39 and 17:18:36 alongside the 16:23:35 run), so the earlier runs shared CPU and `/tmp` with other synthetic tmux sessions. With those gone, the acceptance is deterministic.
+
+- `xvfb-run -a --server-args="-screen 0 1600x1000x24" env BITTY_BENCH_PRIVATE_X=1 tests/tmux.sh --plain` exited 0 on five consecutive independent runs (5-6 s each) at load average 3.07/4.13/4.27 on 12 cores; a sixth run with `--json` also exited 0.
+- That JSON run asserted every step: `alt_w` windows `["0","1"]`, `alt_n_p` active `1`, `alt_a` name `renamed`, `ctrl_shift_r` name `renamed-alt`, `ctrl_left_right` active `1`, `alt_q` panes 2, `alt_enter_j_k` panes 3, `pane_keys` (`alt_h_l_j_k` plus `alt_right` -> `M-l`), `ctrl_a_copy_mode`, `alt_wheel`, `shift_wheel`, `plain_wheel`, `ctrl_shift_c` proof file, `ctrl_space_prefix` proof file, `detach_exit`, `server_cleanup`.
+- Non-vacuity already established and unchanged: forcing `foreground_is_tmux` false keeps tmux window count at 1 and fails the run, because a swallowed Alt+W would create a Bitty tab instead of a tmux window.
+- Regressions on `fcfe452`: `blood test` `picked=75 passed=75`, `blood check`, `blood lint` (0 findings), `scripts/vendor --check`, `scripts/build --check --json`, and `tests/window_check.py`, `render_check.py`, `input_check.py`, `session_check.py`, `history_check.py`, `appearance_check.py`, `fibonacci_check.py`, `scripts/bench --xvfb --self-check` (13 passed) all exited 0.
+- Harness hygiene confirmed: private `-L bitty-tmux-<hex>` socket with a private `TMUX_TMPDIR`, `TMUX`/`TMUX_PANE` unset, private `HOME`, private server killed plus a no-process check, and the owner's default tmux servers (`backup`, `misc`, `school-2`) were listed before and after and never touched.
+- Remaining caveat: acceptance is measured on an otherwise quiet checkout. The harness keeps polling with bounded deadlines, so a heavily loaded host can still time it out; treat repeated failures under known concurrent load as an environment signal before reopening the card.
+
 ### Review notes
 
-Next, fix the `tmux` acceptance as described above, then implement the `graphics` card: transmit and display the Banger PNG fixtures through the Kitty graphics protocol, keep the bounded decoder, then hand the `BITTY_GRAPHICS=1` recognition to the separate `ranger-blood` checkout. Keep the tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
+Next, implement the `graphics` card: transmit and display the Banger PNG fixtures through the Kitty graphics protocol, keep the bounded decoder, then hand the `BITTY_GRAPHICS=1` recognition to the separate `ranger-blood` checkout. Keep the tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 
