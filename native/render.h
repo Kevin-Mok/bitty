@@ -9,7 +9,12 @@ extern "C" {
 
 /* Xft rendering surface attached to a window created by native/x11.c.
    Bitty opens its own display connection and keeps the window handle opaque. */
-uint64_t bitty_render_open(uint64_t x11_handle);
+uint64_t bitty_render_open(uint64_t x11_handle, const uint8_t *family, uint64_t family_len,
+                           uint32_t size_pt);
+/* Reload the configured family at a new point size (zoom). Returns 0 on success. */
+int32_t bitty_render_set_font(uint64_t render, uint32_t size_pt);
+/* Active point size, so the demo can prove the zoom really reached Xft. */
+uint32_t bitty_render_font_size(uint64_t render);
 /* Cell metrics: cell width in the high 32 bits, cell height in the low 32 bits. */
 uint64_t bitty_render_metrics(uint64_t render);
 /* Baseline distance from the cell top, in pixels. */

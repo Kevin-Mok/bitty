@@ -4,7 +4,7 @@ namespace native
 
 /// Opaque window handle: 0 means no live window.
 pub extern service X11 {
-    fn create(width: u32, height: u32, alpha: u8) -> u64 = "bitty_x11_create"
+    fn create(width: u32, height: u32, alpha: u8, bg_r: u8, bg_g: u8, bg_b: u8) -> u64 = "bitty_x11_create"
     fn wait_mapped(handle: u64, timeout_ms: u32) -> i32 = "bitty_x11_wait_mapped"
     fn resize(handle: u64, width: u32, height: u32) -> i32 = "bitty_x11_resize"
     fn hold(handle: u64, hold_ms: u32) -> i32 = "bitty_x11_hold"

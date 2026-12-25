@@ -271,6 +271,9 @@ pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
         spec.width,
         spec.height,
         alpha_byte(spec.alpha_percent),
+        BACKGROUND_R,
+        BACKGROUND_G,
+        BACKGROUND_B,
     )
     if window == 0u64 {
         return SESSION_WINDOW_FAILED
@@ -279,7 +282,7 @@ pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
         let _ = native.X11.close(window)
         return SESSION_WINDOW_FAILED
     }
-    let render: u64 = native.Renderer.open(native.X11.window(window))
+    let render: u64 = native.Renderer.open(native.X11.window(window), FONT_FAMILY, FONT_SIZE_PT)
     if render == 0u64 {
         let _ = native.X11.close(window)
         return SESSION_RENDER_FAILED

@@ -1,7 +1,9 @@
 /// Bitty's entry point. The bootstrap default stays a silent, immediate exit 0;
 /// `BITTY_WINDOW_DEMO_MS=<ms>` runs the window card's verification mode,
 /// `BITTY_RENDER_DEMO_MS=<ms>` runs the renderer card's VT/Xft demo
-/// (`BITTY_RENDER_STEP_MS` sets its dirty-row update delay), and
+/// (`BITTY_RENDER_STEP_MS` sets its dirty-row update delay),
+/// `BITTY_APPEARANCE_DEMO_MS=<ms>` runs the appearance card's theme and zoom
+/// demo (`BITTY_APPEARANCE_STEP_MS` sets the zoom delay), and
 /// `BITTY_SESSION_DEMO_MS=<ms>` runs the integrated shell/input session demo
 /// (`BITTY_SHELL` may pick another interactive program, `BITTY_PASTE_TEXT`
 /// with `BITTY_PASTE_MS` injects one demo bracketed paste).
@@ -30,6 +32,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 .None => 1200u64,
             }
             return render_demo(render_demo_ms, step_ms)
+        }
+        let appearance_demo_ms: u64 = demo_ms("BITTY_APPEARANCE_DEMO_MS")
+        if appearance_demo_ms != 0u64 {
+            let step_ms: u64 = match std.sys.Env.var("BITTY_APPEARANCE_STEP_MS") {
+                .Some(text) => std.num.parse_u64(text) ?? 1200u64,
+                .None => 1200u64,
+            }
+            return appearance_demo(appearance_demo_ms, step_ms)
         }
         let session_demo_ms: u64 = demo_ms("BITTY_SESSION_DEMO_MS")
         if session_demo_ms == 0u64 {

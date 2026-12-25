@@ -7,8 +7,10 @@
 extern "C" {
 #endif
 
-/* Open a 32-bit ARGB X11 window. Returns an opaque handle, or 0 on failure. */
-uint64_t bitty_x11_create(uint32_t width, uint32_t height, uint8_t alpha);
+/* Open a 32-bit ARGB X11 window filled with the theme background. Returns an
+   opaque handle, or 0 on failure. */
+uint64_t bitty_x11_create(uint32_t width, uint32_t height, uint8_t alpha,
+                          uint8_t bg_r, uint8_t bg_g, uint8_t bg_b);
 /* Wait for MapNotify. Returns 0 once mapped, nonzero on timeout or error. */
 int32_t bitty_x11_wait_mapped(uint64_t handle, uint32_t timeout_ms);
 /* Resize the window and repaint. Returns 0 on success. */

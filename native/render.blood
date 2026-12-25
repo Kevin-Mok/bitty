@@ -4,7 +4,9 @@ namespace native
 
 /// Opaque render-surface handle: 0 means no live surface.
 pub extern service Renderer {
-    fn open(window: u64) -> u64 = "bitty_render_open"
+    fn open(window: u64, family: [u8], size_pt: u32) -> u64 = "bitty_render_open"
+    fn set_font(render: u64, size_pt: u32) -> i32 = "bitty_render_set_font"
+    fn font_size(render: u64) -> u32 = "bitty_render_font_size"
     fn metrics(render: u64) -> u64 = "bitty_render_metrics"
     fn ascent(render: u64) -> u32 = "bitty_render_ascent"
     fn resize(render: u64, width: u32, height: u32) -> i32 = "bitty_render_resize"

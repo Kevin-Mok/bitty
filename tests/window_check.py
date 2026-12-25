@@ -5,8 +5,9 @@ Runs only on a private Xvfb display (the shared desktop is refused). It paints a
 red wallpaper window, starts picom, launches Bitty's window demo, and checks:
 
   * the window uses a 32-bit visual, mapped over the wallpaper;
-  * every pixel is premultiplied ARGB at alpha 179/255 (70%), RGB 21,21,21,
-    so a compositor blends it to about 97,21,21 over the red wallpaper;
+  * every pixel is premultiplied ARGB at alpha 179/255 (70%), RGB 0,0,19
+    (the pywal Kitty background), so a compositor blends it to about 76,0,19
+    over the red wallpaper;
   * picom is running and manages the window;
   * the window resizes from 960x600 to 1120x700 and closes cleanly.
 
@@ -47,7 +48,7 @@ HEIGHT = 600
 RESIZED_WIDTH = 1120
 RESIZED_HEIGHT = 700
 ALPHA = 179
-PREMULTIPLIED_RGB = (21, 21, 21)
+PREMULTIPLIED_RGB = (0, 0, 19)
 
 
 def walk(window):

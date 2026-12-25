@@ -17,10 +17,6 @@
 #include <sys/select.h>
 #include <time.h>
 
-#define BITTY_BG_R 30u
-#define BITTY_BG_G 30u
-#define BITTY_BG_B 30u
-
 /* Input event kinds shared with `native/x11.blood` and `app/input.blood`. */
 #define BITTY_INPUT_KEY 1u
 #define BITTY_INPUT_BUTTON 2u
@@ -59,6 +55,9 @@ struct BittyX11 {
     uint32_t width;
     uint32_t height;
     uint8_t alpha;
+    uint8_t bg_r;
+    uint8_t bg_g;
+    uint8_t bg_b;
     int depth;
     int mapped;
     uint32_t *pixels;
@@ -145,9 +144,9 @@ static int bitty_fill(BittyX11 *c) {
     }
     uint32_t a = (uint32_t)c->alpha;
     /* XRender/picom ARGB32 is premultiplied: channel' = channel * alpha / 255. */
-    uint32_t pr = ((uint32_t)BITTY_BG_R * a + 127u) / 255u;
-    uint32_t pg = ((uint32_t)BITTY_BG_G * a + 127u) / 255u;
-    uint32_t pb = ((uint32_t)BITTY_BG_B * a + 127u) / 255u;
+    uint32_t pr = ((uint32_t)c->bg_r * a + 127u) / 255u;
+    uint32_t pg = ((uint32_t)c->bg_g * a + 127u) / 255u;
+    uint32_t pb = ((uint32_t)c->bg_b * a + 127u) / 255u;
     uint32_t pixel = (a << 24) | (pr << 16) | (pg << 8) | pb;
     for (size_t i = 0; i < count; i++) {
         c->pixels[i] = pixel;
@@ -272,7 +271,8 @@ static int bitty_drain(BittyX11 *c) {
     return 0;
 }
 
-uint64_t bitty_x11_create(uint32_t width, uint32_t height, uint8_t alpha) {
+uint64_t bitty_x11_create(uint32_t width, uint32_t height, uint8_t alpha,
+                          uint8_t bg_r, uint8_t bg_g, uint8_t bg_b) {
     if (width == 0u || height == 0u) {
         return 0;
     }
@@ -298,6 +298,9 @@ uint64_t bitty_x11_create(uint32_t width, uint32_t height, uint8_t alpha) {
     c->width = width;
     c->height = height;
     c->alpha = alpha;
+    c->bg_r = bg_r;
+    c->bg_g = bg_g;
+    c->bg_b = bg_b;
     c->autopaint = 1;
     c->colormap = XCreateColormap(dpy, RootWindow(dpy, screen), vinfo.visual, AllocNone);
     if (c->colormap == None) {

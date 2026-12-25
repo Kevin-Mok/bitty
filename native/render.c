@@ -16,6 +16,7 @@
 #include <X11/Xft/Xft.h>
 #include <fontconfig/fontconfig.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -43,6 +44,8 @@ typedef struct BittyRender {
     uint32_t cell_w;
     uint32_t cell_h;
     uint32_t ascent;
+    char *family;
+    uint32_t size_pt;
     BittyColor *colors;
 } BittyRender;
 
@@ -70,25 +73,79 @@ static XRenderColor bitty_premultiplied(uint32_t argb) {
     return c;
 }
 
-static XftFont *bitty_open_font(Display *dpy, int screen) {
-    static const char *patterns[] = {
-        "Hack Nerd Font Mono-19",
-        "Hack Nerd Font Mono:size=19",
-        "monospace:size=19",
-        "DejaVu Sans Mono:size=19",
-        "fixed",
-    };
-    for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
-        XftFont *font = XftFontOpenName(dpy, screen, patterns[i]);
-        if (font != NULL) {
-            return font;
-        }
+static void bitty_measure(BittyRender *r) {
+    r->cell_w = (uint32_t)r->font->max_advance_width;
+    if (r->cell_w == 0u) {
+        XGlyphInfo extents;
+        static const FcChar8 probe[] = "M";
+        XftTextExtentsUtf8(r->dpy, r->font, probe, 1, &extents);
+        r->cell_w = (uint32_t)extents.xOff;
     }
-    return NULL;
+    if (r->cell_w == 0u) {
+        r->cell_w = 1u;
+    }
+    int height = r->font->ascent + r->font->descent;
+    r->cell_h = height > 0 ? (uint32_t)height : 1u;
+    r->ascent = (uint32_t)r->font->ascent;
 }
 
-uint64_t bitty_render_open(uint64_t x11_handle) {
-    if (x11_handle == 0) {
+/* Open the configured family at `size_pt`, falling back to generic monospace
+   faces so a missing Nerd Font degrades instead of refusing to start. */
+static XftFont *bitty_open_font(Display *dpy, int screen, const char *family, uint32_t size_pt) {
+    if (family == NULL) {
+        return NULL;
+    }
+    size_t len = strlen(family);
+    char *pattern = (char *)malloc(len + 24u);
+    if (pattern == NULL) {
+        return NULL;
+    }
+    memcpy(pattern, family, len);
+    snprintf(pattern + len, 24u, ":size=%u", size_pt);
+    XftFont *font = XftFontOpenName(dpy, screen, pattern);
+    free(pattern);
+    if (font != NULL) {
+        return font;
+    }
+    char fallback[64];
+    snprintf(fallback, sizeof(fallback), "monospace:size=%u", size_pt);
+    font = XftFontOpenName(dpy, screen, fallback);
+    if (font != NULL) {
+        return font;
+    }
+    snprintf(fallback, sizeof(fallback), "DejaVu Sans Mono:size=%u", size_pt);
+    font = XftFontOpenName(dpy, screen, fallback);
+    if (font != NULL) {
+        return font;
+    }
+    return XftFontOpenName(dpy, screen, "fixed");
+}
+
+/* Copy the configured family into the context; reject empty, overlong or
+   embedded NUL names so a pattern string cannot be malformed. */
+static int bitty_set_family(BittyRender *r, const uint8_t *family, uint64_t len) {
+    if (family == NULL || len == 0u || len > 200u) {
+        return 1;
+    }
+    for (uint64_t i = 0u; i < len; i++) {
+        if (family[i] == 0u) {
+            return 1;
+        }
+    }
+    char *copy = (char *)malloc((size_t)len + 1u);
+    if (copy == NULL) {
+        return 1;
+    }
+    memcpy(copy, family, (size_t)len);
+    copy[len] = '\0';
+    free(r->family);
+    r->family = copy;
+    return 0;
+}
+
+uint64_t bitty_render_open(uint64_t x11_handle, const uint8_t *family, uint64_t family_len,
+                           uint32_t size_pt) {
+    if (x11_handle == 0 || size_pt == 0u) {
         return 0;
     }
     Window win = (Window)x11_handle;
@@ -121,8 +178,15 @@ uint64_t bitty_render_open(uint64_t x11_handle) {
         XCloseDisplay(dpy);
         return 0;
     }
-    r->font = bitty_open_font(dpy, screen);
+    if (bitty_set_family(r, family, family_len) != 0) {
+        free(r);
+        XCloseDisplay(dpy);
+        return 0;
+    }
+    r->size_pt = size_pt;
+    r->font = bitty_open_font(dpy, screen, r->family, size_pt);
     if (r->font == NULL) {
+        free(r->family);
         free(r);
         XCloseDisplay(dpy);
         return 0;
@@ -130,6 +194,7 @@ uint64_t bitty_render_open(uint64_t x11_handle) {
     r->draw = XftDrawCreate(dpy, win, r->visual, r->colormap);
     if (r->draw == NULL) {
         XftFontClose(dpy, r->font);
+        free(r->family);
         free(r);
         XCloseDisplay(dpy);
         return 0;
@@ -138,6 +203,7 @@ uint64_t bitty_render_open(uint64_t x11_handle) {
     if (r->dest == None) {
         XftDrawDestroy(r->draw);
         XftFontClose(dpy, r->font);
+        free(r->family);
         free(r);
         XCloseDisplay(dpy);
         return 0;
@@ -147,23 +213,12 @@ uint64_t bitty_render_open(uint64_t x11_handle) {
         XRenderFreePicture(dpy, r->dest);
         XftDrawDestroy(r->draw);
         XftFontClose(dpy, r->font);
+        free(r->family);
         free(r);
         XCloseDisplay(dpy);
         return 0;
     }
-    r->cell_w = (uint32_t)r->font->max_advance_width;
-    if (r->cell_w == 0u) {
-        XGlyphInfo extents;
-        static const FcChar8 probe[] = "M";
-        XftTextExtentsUtf8(dpy, r->font, probe, 1, &extents);
-        r->cell_w = (uint32_t)extents.xOff;
-    }
-    if (r->cell_w == 0u) {
-        r->cell_w = 1u;
-    }
-    int height = r->font->ascent + r->font->descent;
-    r->cell_h = height > 0 ? (uint32_t)height : 1u;
-    r->ascent = (uint32_t)r->font->ascent;
+    bitty_measure(r);
     return (uint64_t)(uintptr_t)r;
 }
 
@@ -178,6 +233,29 @@ uint64_t bitty_render_metrics(uint64_t handle) {
 uint32_t bitty_render_ascent(uint64_t handle) {
     BittyRender *r = bitty_render_ctx(handle);
     return r == NULL ? 0u : r->ascent;
+}
+
+uint32_t bitty_render_font_size(uint64_t handle) {
+    BittyRender *r = bitty_render_ctx(handle);
+    return r == NULL ? 0u : r->size_pt;
+}
+
+int32_t bitty_render_set_font(uint64_t handle, uint32_t size_pt) {
+    BittyRender *r = bitty_render_ctx(handle);
+    if (r == NULL || size_pt == 0u || r->family == NULL) {
+        return 1;
+    }
+    XftFont *font = bitty_open_font(r->dpy, r->screen, r->family, size_pt);
+    if (font == NULL) {
+        return 1;
+    }
+    if (r->font != NULL) {
+        XftFontClose(r->dpy, r->font);
+    }
+    r->font = font;
+    r->size_pt = size_pt;
+    bitty_measure(r);
+    return 0;
 }
 
 int32_t bitty_render_resize(uint64_t handle, uint32_t width, uint32_t height) {
@@ -295,6 +373,8 @@ int32_t bitty_render_close(uint64_t handle) {
         XftFontClose(r->dpy, r->font);
         r->font = NULL;
     }
+    free(r->family);
+    r->family = NULL;
     XCloseDisplay(r->dpy);
     r->dpy = NULL;
     free(r);

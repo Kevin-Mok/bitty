@@ -14,7 +14,7 @@ pub const WINDOW_CLOSE_FAILED: u8 = 4u8
 pub struct Spec {
     width: u32 = 960u32,
     height: u32 = 600u32,
-    alpha_percent: u8 = 70u8,
+    alpha_percent: u8 = OPACITY_PERCENT,
     title: str = "Bitty",
 }
 
@@ -32,7 +32,8 @@ pub fn alpha_byte(percent: u8) -> u8 {
 /// so an external observer sees both geometries. Returns one of WINDOW_*.
 pub fn window_demo(hold_ms: u64) -> u8 needs { native.X11 } {
     let spec = default_spec()
-    let handle = native.X11.create(spec.width, spec.height, alpha_byte(spec.alpha_percent))
+    let handle = native.X11.create(spec.width, spec.height, alpha_byte(spec.alpha_percent),
+        BACKGROUND_R, BACKGROUND_G, BACKGROUND_B)
     if handle == 0u64 {
         return WINDOW_OPEN_FAILED
     }

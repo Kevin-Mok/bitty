@@ -1,0 +1,81 @@
+/// Appearance card: the desktop colour theme. Values mirror the pywal palette
+/// that `~/.config/kitty/kitty.conf` includes, with Kitty's own overrides
+/// (`cursor #ffffff`, `cursor_text_color #000000`) winning over the pywal ones.
+///
+/// This is one owner for the background, foreground, cursor and 16 ANSI colours:
+/// the renderer's row erasure, default text and cursor block all resolve here,
+/// and no second `0x1E1E1E` constant is left behind. Verification:
+/// `tests/appearance_check.py` compares the reported theme with the live Kitty
+/// files on every run, so a stale palette fails instead of silently drifting.
+namespace bitty
+
+/// Background/foreground/cursor channels as compile-time constants, so the
+/// renderer can alias them without a second source of truth.
+pub const BACKGROUND_R: u8 = 0x00u8
+pub const BACKGROUND_G: u8 = 0x00u8
+pub const BACKGROUND_B: u8 = 0x1Bu8
+pub const FOREGROUND_R: u8 = 0xD8u8
+pub const FOREGROUND_G: u8 = 0xDAu8
+pub const FOREGROUND_B: u8 = 0xDFu8
+pub const CURSOR_R: u8 = 0xFFu8
+pub const CURSOR_G: u8 = 0xFFu8
+pub const CURSOR_B: u8 = 0xFFu8
+pub const CURSOR_TEXT_R: u8 = 0x00u8
+pub const CURSOR_TEXT_G: u8 = 0x00u8
+pub const CURSOR_TEXT_B: u8 = 0x00u8
+
+@derive(Copy)
+pub struct Theme {
+    background: vt.Rgb,
+    foreground: vt.Rgb,
+    cursor: vt.Rgb,
+    cursor_text: vt.Rgb,
+    ansi: [vt.Rgb; 16],
+}
+
+/// The live desktop palette: pywal `neon-japan` values from
+/// `~/.cache/wal/colors-kitty.conf`.
+pub const DESKTOP_THEME: Theme = Theme {
+    background: vt.Rgb { r: BACKGROUND_R, g: BACKGROUND_G, b: BACKGROUND_B },
+    foreground: vt.Rgb { r: FOREGROUND_R, g: FOREGROUND_G, b: FOREGROUND_B },
+    cursor: vt.Rgb { r: CURSOR_R, g: CURSOR_G, b: CURSOR_B },
+    cursor_text: vt.Rgb { r: CURSOR_TEXT_R, g: CURSOR_TEXT_G, b: CURSOR_TEXT_B },
+    ansi: [
+        vt.Rgb { r: 0x96u8, g: 0x98u8, b: 0x9Du8 },
+        vt.Rgb { r: 0xA6u8, g: 0x3Du8, b: 0x94u8 },
+        vt.Rgb { r: 0xAEu8, g: 0x3Eu8, b: 0x8Du8 },
+        vt.Rgb { r: 0xB7u8, g: 0x40u8, b: 0x87u8 },
+        vt.Rgb { r: 0xB5u8, g: 0x39u8, b: 0x78u8 },
+        vt.Rgb { r: 0xBCu8, g: 0x3Cu8, b: 0x70u8 },
+        vt.Rgb { r: 0xB8u8, g: 0x35u8, b: 0x60u8 },
+        vt.Rgb { r: 0xD8u8, g: 0xDAu8, b: 0xDFu8 },
+        vt.Rgb { r: 0xA4u8, g: 0xA6u8, b: 0xABu8 },
+        vt.Rgb { r: 0xAFu8, g: 0x47u8, b: 0x9Du8 },
+        vt.Rgb { r: 0xB8u8, g: 0x48u8, b: 0x96u8 },
+        vt.Rgb { r: 0xC1u8, g: 0x4Au8, b: 0x90u8 },
+        vt.Rgb { r: 0xBFu8, g: 0x43u8, b: 0x81u8 },
+        vt.Rgb { r: 0xC6u8, g: 0x45u8, b: 0x79u8 },
+        vt.Rgb { r: 0xC3u8, g: 0x3Fu8, b: 0x69u8 },
+        vt.Rgb { r: 0xE0u8, g: 0xE2u8, b: 0xE7u8 },
+    ],
+}
+
+pub fn desktop_theme() -> Theme {
+    DESKTOP_THEME
+}
+
+/// Build the VT palette from the theme. Default colours and the 16 ANSI
+/// entries all resolve through this palette; an application's `OSC 4/10/11/12`
+/// override still wins because `Palette.set` writes the override slot.
+pub fn palette_for(theme: Theme) -> vt.Palette {
+    let palette: vt.Palette = vt.Palette.default_dark()
+    palette.set(vt.ColorTarget.Foreground, theme.foreground)
+    palette.set(vt.ColorTarget.Background, theme.background)
+    palette.set(vt.ColorTarget.Cursor, theme.cursor)
+    let idx: u8 = 0u8
+    while idx < 16u8 {
+        palette.set(vt.ColorTarget.Palette(idx), theme.ansi[idx.to_u64()])
+        idx += 1u8
+    }
+    palette
+}

@@ -12,11 +12,11 @@ pub const RENDER_SURFACE_FAILED: u8 = 2u8
 pub const RENDER_IO_FAILED: u8 = 3u8
 pub const RENDER_CLOSE_FAILED: u8 = 4u8
 
-/// The window card's background RGB (0x1E1E1E), reused for row erasure and cursor
-/// contrast until the `appearance` card owns the theme.
-pub const SURFACE_BG_R: u8 = 0x1Eu8
-pub const SURFACE_BG_G: u8 = 0x1Eu8
-pub const SURFACE_BG_B: u8 = 0x1Eu8
+/// The desktop theme's background channels, reused for row erasure and cursor
+/// contrast. Aliased from `app/theme.blood` so the theme has one owner.
+pub const SURFACE_BG_R: u8 = BACKGROUND_R
+pub const SURFACE_BG_G: u8 = BACKGROUND_G
+pub const SURFACE_BG_B: u8 = BACKGROUND_B
 
 /// Deterministic first frame: ANSI red and blue backgrounds, Unicode text,
 /// 256-colour and truecolor foregrounds, and a cursor away from the coloured
@@ -28,6 +28,12 @@ pub const DEMO_INITIAL: str =
 /// Second frame: recolour row 0 green and move the cursor onto it. Nothing in
 /// row 2 changes, so a correct dirty-row renderer never repaints it.
 pub const DEMO_STEP: str = "\x1b[1;1H\x1b[42m          \x1b[0m\x1b[1;3H"
+
+/// Appearance demo frame: row 0 paints the 16 theme ANSI swatches, row 1
+/// writes default-foreground text and row 2 parks the steady block cursor on
+/// a `#` so the white block and black cursor text are both observable.
+pub const APPEARANCE_INITIAL: str =
+    "\x1b[1;1H\x1b[40m  \x1b[41m  \x1b[42m  \x1b[43m  \x1b[44m  \x1b[45m  \x1b[46m  \x1b[47m  \x1b[100m  \x1b[101m  \x1b[102m  \x1b[103m  \x1b[104m  \x1b[105m  \x1b[106m  \x1b[107m  \x1b[0m\x1b[2;1Happearance 19pt\x1b[3;1H#\x1b[3;1H"
 
 /// Pack unpremultiplied channels into one ARGB word.
 pub fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
@@ -81,6 +87,7 @@ pub struct View {
 
 pub fn View.create(surface: Surface) -> View {
     let term: vt.Terminal = vt.Terminal.new(surface.rows, surface.cols)
+    term.set_palette(palette_for(desktop_theme()))
     View {
         term,
         surface,
@@ -156,7 +163,7 @@ priv fn draw_row(v: View, row: u64) -> bool needs { native.Renderer } {
                 let text: str = cell_text(cell, v.term, row, col)
                 if text.len > 0u64 {
                     if native.Renderer.text(s.render, x, y + s.ascent,
-                            argb(0xFFu8, SURFACE_BG_R, SURFACE_BG_G, SURFACE_BG_B), text) != 0i32 {
+                            argb(0xFFu8, CURSOR_TEXT_R, CURSOR_TEXT_G, CURSOR_TEXT_B), text) != 0i32 {
                         ok = false
                     }
                 }
@@ -224,6 +231,26 @@ pub fn View.resize(mut v: View, width: u32, height: u32) needs { native.Renderer
     v.term.resize(rows.to_u64(), cols.to_u64())
 }
 
+/// Kitty-style zoom: reload the configured family at `base + steps` points,
+/// re-measure cells, then reflow the emulator to the new grid. A failed font
+/// open keeps the old surface untouched.
+pub fn View.zoom(mut v: View, steps: i32) -> bool needs { native.Renderer } {
+    let size: u32 = font_size_for_zoom(steps)
+    if native.Renderer.set_font(v.surface.render, size) != 0i32 {
+        return false
+    }
+    let metrics: u64 = native.Renderer.metrics(v.surface.render)
+    v.surface.cell_w = (metrics >> 32u64).to_u32()
+    v.surface.cell_h = (metrics & 0xFFFF_FFFFu64).to_u32()
+    v.surface.ascent = native.Renderer.ascent(v.surface.render)
+    let (cols, rows) = grid_for_metrics(v.surface.width, v.surface.height,
+        v.surface.cell_w, v.surface.cell_h)
+    v.surface.cols = cols.to_u64()
+    v.surface.rows = rows.to_u64()
+    v.term.resize(rows.to_u64(), cols.to_u64())
+    true
+}
+
 priv fn emit(line: str) -> bool needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(line)?
@@ -231,6 +258,84 @@ priv fn emit(line: str) -> bool needs { std.sys.Stdio } {
     } catch {
         std.sys.IoError { .. } => false,
     }
+}
+
+priv fn push_rgb(mut b: std.bytes.Bytes, c: vt.Rgb) {
+    b.push_str("[")
+    b.push_u64(c.r.to_u64())
+    b.push_str(",")
+    b.push_u64(c.g.to_u64())
+    b.push_str(",")
+    b.push_u64(c.b.to_u64())
+    b.push_str("]")
+}
+
+/// Appearance report: the compile-time theme plus the measured metrics, so the
+/// acceptance harness can compare against the live Kitty files and pixels.
+priv fn trace_appearance(s: Surface, render: u64, theme: Theme) -> str
+    needs { native.Renderer } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"event\":\"appearance\",\"width\":")
+    b.push_u64(s.width.to_u64())
+    b.push_str(",\"height\":")
+    b.push_u64(s.height.to_u64())
+    b.push_str(",\"cell_w\":")
+    b.push_u64(s.cell_w.to_u64())
+    b.push_str(",\"cell_h\":")
+    b.push_u64(s.cell_h.to_u64())
+    b.push_str(",\"ascent\":")
+    b.push_u64(s.ascent.to_u64())
+    b.push_str(",\"cols\":")
+    b.push_u64(s.cols)
+    b.push_str(",\"rows\":")
+    b.push_u64(s.rows)
+    b.push_str(",\"font_family\":\"")
+    b.push_str(FONT_FAMILY)
+    b.push_str("\",\"font_size\":")
+    b.push_u64(native.Renderer.font_size(render).to_u64())
+    b.push_str(",\"opacity_percent\":")
+    b.push_u64(OPACITY_PERCENT.to_u64())
+    b.push_str(",\"alpha\":")
+    b.push_u64(alpha_byte(OPACITY_PERCENT).to_u64())
+    b.push_str(",\"cursor_shape\":\"block\",\"cursor_blink\":")
+    b.push_str(if CURSOR_BLINK { "true" } else { "false" })
+    b.push_str(",\"background\":")
+    push_rgb(mut b, theme.background)
+    b.push_str(",\"foreground\":")
+    push_rgb(mut b, theme.foreground)
+    b.push_str(",\"cursor\":")
+    push_rgb(mut b, theme.cursor)
+    b.push_str(",\"cursor_text\":")
+    push_rgb(mut b, theme.cursor_text)
+    b.push_str(",\"ansi\":[")
+    let idx: u64 = 0u64
+    while idx < 16u64 {
+        if idx > 0u64 {
+            b.push_str(",")
+        }
+        push_rgb(mut b, theme.ansi[idx])
+        idx += 1u64
+    }
+    b.push_str("]}\n")
+    b.to_str() ?? ""
+}
+
+priv fn trace_zoom(render: u64, s: Surface) -> str needs { native.Renderer } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"event\":\"zoom\",\"font_size\":")
+    b.push_u64(native.Renderer.font_size(render).to_u64())
+    b.push_str(",\"cell_w\":")
+    b.push_u64(s.cell_w.to_u64())
+    b.push_str(",\"cell_h\":")
+    b.push_u64(s.cell_h.to_u64())
+    b.push_str(",\"ascent\":")
+    b.push_u64(s.ascent.to_u64())
+    b.push_str(",\"cols\":")
+    b.push_u64(s.cols)
+    b.push_str(",\"rows\":")
+    b.push_u64(s.rows)
+    b.push_str("}\n")
+    b.to_str() ?? ""
 }
 
 priv fn trace_start(s: Surface) -> str {
@@ -284,6 +389,9 @@ pub fn render_demo(hold_ms: u64, step_ms: u64) -> u8
         spec.width,
         spec.height,
         alpha_byte(spec.alpha_percent),
+        BACKGROUND_R,
+        BACKGROUND_G,
+        BACKGROUND_B,
     )
     if window == 0u64 {
         return RENDER_WINDOW_FAILED
@@ -292,7 +400,7 @@ pub fn render_demo(hold_ms: u64, step_ms: u64) -> u8
         let _ = native.X11.close(window)
         return RENDER_WINDOW_FAILED
     }
-    let render: u64 = native.Renderer.open(native.X11.window(window))
+    let render: u64 = native.Renderer.open(native.X11.window(window), FONT_FAMILY, FONT_SIZE_PT)
     if render == 0u64 {
         let _ = native.X11.close(window)
         return RENDER_SURFACE_FAILED
@@ -347,6 +455,117 @@ pub fn render_demo(hold_ms: u64, step_ms: u64) -> u8
             view.feed(DEMO_STEP)
             let (rows_2, painted_2) = view.render(false)
             let cursor_2: vt.Cursor = view.term.cursor()
+            let _ = emit(trace_frame(2u64, rows_2, cursor_2))
+            if !painted_2 {
+                outcome = RENDER_IO_FAILED
+                break
+            }
+            stepped = true
+        }
+        let now_geometry: u64 = native.X11.geometry(window)
+        let now_width: u32 = (now_geometry >> 32u64).to_u32()
+        let now_height: u32 = (now_geometry & 0xFFFF_FFFFu64).to_u32()
+        if now_width != view.surface.width || now_height != view.surface.height {
+            view.resize(now_width, now_height)
+            let (rows_3, painted_3) = view.render(true)
+            let cursor_3: vt.Cursor = view.term.cursor()
+            let _ = emit(trace_frame(3u64, rows_3, cursor_3))
+            if !painted_3 {
+                outcome = RENDER_IO_FAILED
+                break
+            }
+        }
+    }
+    let surface_closed: i32 = native.Renderer.close(view.surface.render)
+    let window_closed: i32 = native.X11.close(view.surface.window)
+    if surface_closed != 0i32 || window_closed != 0i32 {
+        return RENDER_CLOSE_FAILED
+    }
+    outcome
+}
+
+/// Appearance demo: paint the theme swatches, default text and steady cursor,
+/// report the compile-time appearance, then apply a +1 point Kitty-style zoom
+/// and repaint. Reports the zoomed metrics so the acceptance harness can check
+/// font reload, cell re-measure and grid reflow in one run.
+pub fn appearance_demo(hold_ms: u64, step_ms: u64) -> u8
+    needs { native.X11, native.Renderer, std.sys.Stdio } {
+    let spec = default_spec()
+    let theme: Theme = desktop_theme()
+    let window: u64 = native.X11.create(
+        spec.width,
+        spec.height,
+        alpha_byte(spec.alpha_percent),
+        theme.background.r,
+        theme.background.g,
+        theme.background.b,
+    )
+    if window == 0u64 {
+        return RENDER_WINDOW_FAILED
+    }
+    if native.X11.wait_mapped(window, 2000u32) != 0i32 {
+        let _ = native.X11.close(window)
+        return RENDER_WINDOW_FAILED
+    }
+    let render: u64 = native.Renderer.open(native.X11.window(window), FONT_FAMILY, FONT_SIZE_PT)
+    if render == 0u64 {
+        let _ = native.X11.close(window)
+        return RENDER_SURFACE_FAILED
+    }
+    let geometry: u64 = native.X11.geometry(window)
+    let width: u32 = (geometry >> 32u64).to_u32()
+    let height: u32 = (geometry & 0xFFFF_FFFFu64).to_u32()
+    let metrics: u64 = native.Renderer.metrics(render)
+    let cell_w: u32 = (metrics >> 32u64).to_u32()
+    let cell_h: u32 = (metrics & 0xFFFF_FFFFu64).to_u32()
+    let ascent: u32 = native.Renderer.ascent(render)
+    let (cols, rows) = grid_for_metrics(width, height, cell_w, cell_h)
+    let alpha: u8 = native.X11.alpha(window).to_u8()
+    let surface: Surface = Surface {
+        window,
+        render,
+        width,
+        height,
+        cell_w,
+        cell_h,
+        ascent,
+        cols: cols.to_u64(),
+        rows: rows.to_u64(),
+        bg_argb: argb(alpha, theme.background.r, theme.background.g, theme.background.b),
+    }
+    let view: View = View.create(surface)
+    view.feed(APPEARANCE_INITIAL)
+    let (drawn, painted) = view.render(true)
+    let cursor: vt.Cursor = view.term.cursor()
+    let _ = emit(trace_appearance(surface, render, theme))
+    let _ = emit(trace_frame(1u64, drawn, cursor))
+    if !painted {
+        let _ = native.Renderer.close(render)
+        let _ = native.X11.close(window)
+        return RENDER_IO_FAILED
+    }
+    let started: u64 = std.perf.now_ns()
+    let deadline: u64 = started + hold_ms * 1_000_000u64
+    let step_at: u64 = started + step_ms * 1_000_000u64
+    let stepped: bool = false
+    let outcome: u8 = RENDER_OK
+    while std.perf.now_ns() < deadline {
+        let held: i32 = native.X11.hold(window, 10u32)
+        if held == 3i32 {
+            break
+        }
+        if held != 0i32 {
+            outcome = RENDER_IO_FAILED
+            break
+        }
+        if !stepped && std.perf.now_ns() >= step_at {
+            if !view.zoom(1i32) {
+                outcome = RENDER_SURFACE_FAILED
+                break
+            }
+            let (rows_2, painted_2) = view.render(true)
+            let cursor_2: vt.Cursor = view.term.cursor()
+            let _ = emit(trace_zoom(render, view.surface))
             let _ = emit(trace_frame(2u64, rows_2, cursor_2))
             if !painted_2 {
                 outcome = RENDER_IO_FAILED

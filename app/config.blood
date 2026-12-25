@@ -1,0 +1,38 @@
+/// Appearance card: the compile-time desktop configuration transcribed from the
+/// owner's live Kitty setup. Bitty deliberately has no runtime configuration
+/// framework, so wallpaper or font changes mean editing these constants and
+/// rebuilding. `tests/appearance_check.py` compares them with `kitty.conf` and
+/// its pywal include so drift fails loudly.
+namespace bitty
+
+/// Kitty `font_family` (`Hack Nerd Font Mono`); `bold_font` is the same family.
+pub const FONT_FAMILY: str = "Hack Nerd Font Mono"
+
+/// Kitty `font_size` in points.
+pub const FONT_SIZE_PT: u32 = 19u32
+
+/// Kitty `change_font_size` step of 1.0 applied by every zoom binding.
+pub const FONT_ZOOM_STEP_PT: u32 = 1u32
+
+/// Safety bounds for repeated zoom. Kitty also refuses unusable sizes; Bitty
+/// clamps instead of letting a font open fail at the surface stage.
+pub const FONT_SIZE_MIN_PT: u32 = 4u32
+pub const FONT_SIZE_MAX_PT: u32 = 128u32
+
+/// Kitty `background_opacity 0.7`, expressed as an integer percent.
+pub const OPACITY_PERCENT: u8 = 70u8
+
+/// Kitty `cursor_blink_interval 0` means a steady block cursor.
+pub const CURSOR_BLINK: bool = false
+
+/// Point size after `steps` zoom increments (+1/-1), clamped to the safe range.
+pub fn font_size_for_zoom(steps: i32) -> u32 {
+    let size: i64 = FONT_SIZE_PT.to_i64() + steps.to_i64() * FONT_ZOOM_STEP_PT.to_i64()
+    if size < FONT_SIZE_MIN_PT.to_i64() {
+        return FONT_SIZE_MIN_PT
+    }
+    if size > FONT_SIZE_MAX_PT.to_i64() {
+        return FONT_SIZE_MAX_PT
+    }
+    size.to_u32()
+}

@@ -224,7 +224,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] shell
 - [x] renderer
 - [x] input
-- [ ] appearance
+- [x] appearance
 - [ ] history
 - [ ] fibonacci
 - [ ] tmux
@@ -405,9 +405,45 @@ Accepted risks:
 - Host-level shortcuts (Alt+W, Alt+H/J/K/L, Ctrl+Left/Right, Ctrl+Shift+C) and tmux forwarding belong to the `tmux` and `fibonacci` cards; this card only proves the raw VT routing underneath.
 - Automated checks still read Xvfb pre-composite pixels; real-desktop transparency, picom blending and multi-monitor behavior remain manual owner checks.
 
+### Appearance card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19, Xft/fontconfig and a private Xvfb display. The owner's desktop was never targeted; the live Kitty files were only parsed as the expected values.
+
+- RED: `env -u DISPLAY blood test` refused with `FONT_FAMILY`, `font_size_for_zoom`, `Theme` and `OPACITY_PERCENT` unbound before `app/config.blood` and `app/theme.blood` existed; `xvfb-run -a ... python3 tests/appearance_check.py --plain --binary target/bitty` exited 3 with `[fail] Bitty exited before reporting its appearance (0)` against the input-card binary.
+- Checks: `env -u DISPLAY blood test` exited 0 with `picked=30 passed=30 failed=0 refused=0` (7 new appearance/theme tests); `blood check` exited 0; `blood lint` exited 0 with `0 lint findings`; `scripts/vendor --check` remains green.
+- Build and smoke: `env -u DISPLAY scripts/build --check --json` exited 0 with `"ok":true`, silent 0-byte stdout/stderr and exit 0.
+- Acceptance: `xvfb-run -a --server-args="-screen 0 1280x800x24" env BITTY_BENCH_PRIVATE_X=1 python3 tests/appearance_check.py --plain --json` exited 0 with `"ok":true`.
+  * Font: `fc-match` resolved `Hack Nerd Font Mono:size=19` to that family; measured cells `16x32` with ascent 25 in a `60x18` grid at 960x600.
+  * Opacity: alpha 179 (70%) on every empty cell, premultiplied background `(0,0,19,179)` from theme `#00001B`.
+  * Palette: all 16 swatches painted exactly the pywal values (color0 `(150,152,157)`, color1 `(166,61,148)`, color4 `(181,57,120)`, color15 `(224,226,231)`); default foreground text painted 588 theme-coloured pixels from `#D8DADF`.
+  * Cursor: steady white block `(255,255,255,255)` with 79 black cursor-text pixels from `#000000`.
+  * Zoom: a +1 point step reloaded Xft to size 20, re-measured `17x33` with ascent 26, reflowed to `56x18`, and repainted the theme swatches and cursor; Bitty exited 0 and left no mapped window.
+- Non-vacuity: a scratch build `/tmp/opencode/bitty-appearance-mut` with `OPACITY_PERCENT = 100u8` exited 3 with `[fail] opacity_percent=100, Kitty has 70`; the unmodified build passes.
+- Guards: `DISPLAY=:1 python3 tests/appearance_check.py` and bare `xvfb-run -a` without `BITTY_BENCH_PRIVATE_X=1` each exited 4 with `refusing:`; a missing binary exited 2.
+- Regressions: `tests/window_check.py` exited 0 (`[ok] transparent ARGB window opened, resized and closed`); `tests/render_check.py` exited 0 (`[ok] VT cells, colours, Unicode, cursor and dirty rows rendered through Xft`); `tests/session_check.py` exited 0 (`[ok] Fish session starts, accepts typed input, exits and reaps cleanly`); `tests/input_check.py` exited 0 (`[ok] keyboard, mouse, focus, bracketed paste and terminal replies routed`); `scripts/bench --xvfb --self-check` exited 0 with `13 passed`.
+
+Implementation notes and deviations:
+
+- `app/config.blood` owns the compile-time desktop values: `Hack Nerd Font Mono` at 19 pt, 1 pt zoom steps, a 4-128 pt zoom clamp, 70% opacity, and a steady block cursor. `app/theme.blood` owns background/foreground/cursor/cursor-text channels and the 16 pywal ANSI entries, transcribed from `~/.cache/wal/colors-kitty.conf` with Kitty's `cursor #ffffff` and `cursor_text_color #000000` overrides.
+- `View.create` installs `palette_for(desktop_theme())` into the VT terminal, so default text, ANSI/256/truecolor cells, reverse video and the cursor all resolve from the theme. `SURFACE_BG_*` aliases the theme channels; the cursor block uses `#FFFFFF` and its text uses `#000000`.
+- `native/x11.c` now receives background channels from `app/theme.blood` at `bitty_x11_create`, removing the second `0x1E1E1E` constant, so the whole window including the partial row below the grid carries the Kitty background.
+- `native/render.c` opens the configured family at an explicit point size, exposes `bitty_render_set_font`/`bitty_render_font_size` and re-measures cell metrics after a reload. Fallbacks stay monospace, DejaVu Sans Mono and fixed so a missing Nerd Font degrades instead of failing the surface.
+- `View.zoom` reloads the font, re-measures cells, reflows the VT grid and leaves the old surface untouched if the font open fails. `app/render.blood` gained `appearance_demo`, wired from `app/main.blood` through `BITTY_APPEARANCE_DEMO_MS`/`BITTY_APPEARANCE_STEP_MS`.
+- Declared integration edits beyond the card's four owned app/native paths: `app/main.blood`, `app/session.blood`, `app/window.blood` (opacity constant), `native/x11.c`, `native/x11.h`, `native/x11.blood`, and the expected background/palette constants in `tests/window_check.py`, `tests/render_check.py` and `tests/input_check.py`.
+- `app/theme_tests.blood` pins the theme, palette application, config, zoom clamp, background aliasing and opacity; `tests/appearance_check.py` is the card acceptance harness and refuses any display not served by a local Xvfb.
+
+Accepted risks:
+
+- Bold, italic, underline/undercurl, strike and blink faces are still not drawn; the regular face now matches Kitty, but `bold_font` and style-specific faces remain unrealized.
+- Zoom is a proven engine (`View.zoom` plus the Xft reload), not yet a keyboard binding. The host zoom bindings (`ctrl+equal`, `ctrl+minus`, `ctrl+alt+up/down`, `ctrl+shift+up/down`) belong to the later host-shortcut work and are not wired here.
+- The pywal palette is baked at compile time by design; a wallpaper change means editing `app/theme.blood` and rebuilding. `tests/appearance_check.py` fails on that drift but cannot update the constants itself.
+- Automated checks read Xvfb's pre-composite pixels and a 96 dpi display; real-desktop wallpaper through 70% opacity, picom blending, multi-monitor scaling and glyph hinting remain manual owner checks.
+- Only ASCII text, accented Latin and Nerd Font glyphs were exercised; wide CJK fallback and colour emoji stay previous-card gaps.
+- `tests/appearance_check.py` parses the owner's Kitty files, so it is a desktop acceptance check; a fresh checkout without that configuration exits 2 as usage rather than claiming a pass.
+
 ### Review notes
 
-Next, implement the `appearance` card: match the desktop font, opacity, palette, cursor and zoom, then keep the input card's measured metrics and reply path intact. Session integration replaced the shell card's approximate 8x16 PTY grid with `grid_for_metrics`; real keyboard, mouse, focus and bracketed paste now render through `bitty.View`.
+Next, implement the `history` card: scrollback, selection, primary clipboard, copy and paste, keeping the appearance theme and the input card's measured metrics and reply path intact. Session integration replaced the shell card's approximate 8x16 PTY grid with `grid_for_metrics`; real keyboard, mouse, focus and bracketed paste now render through `bitty.View`.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 

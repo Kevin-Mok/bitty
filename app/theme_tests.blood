@@ -1,0 +1,68 @@
+/// Appearance card regression: the compile-time theme mirrors the desktop Kitty
+/// configuration and its pywal palette, and zoom/opacity policy stays exact.
+namespace bitty
+
+test "desktop theme matches Kitty background, foreground and cursor" {
+    let t: Theme = desktop_theme()
+    assert t.background.r == 0x00u8
+    assert t.background.g == 0x00u8
+    assert t.background.b == 0x1Bu8
+    assert t.foreground.r == 0xD8u8
+    assert t.foreground.g == 0xDAu8
+    assert t.foreground.b == 0xDFu8
+    assert t.cursor.r == 0xFFu8
+    assert t.cursor.g == 0xFFu8
+    assert t.cursor.b == 0xFFu8
+    assert t.cursor_text.r == 0x00u8
+    assert t.cursor_text.g == 0x00u8
+    assert t.cursor_text.b == 0x00u8
+}
+
+test "desktop theme carries the pywal 16-colour palette" {
+    let t: Theme = desktop_theme()
+    assert t.ansi[0u64].r == 0x96u8
+    assert t.ansi[1u64] == vt.Rgb.new(0xA6u8, 0x3Du8, 0x94u8)
+    assert t.ansi[4u64] == vt.Rgb.new(0xB5u8, 0x39u8, 0x78u8)
+    assert t.ansi[7u64] == vt.Rgb.new(0xD8u8, 0xDAu8, 0xDFu8)
+    assert t.ansi[8u64] == vt.Rgb.new(0xA4u8, 0xA6u8, 0xABu8)
+    assert t.ansi[9u64] == vt.Rgb.new(0xAFu8, 0x47u8, 0x9Du8)
+    assert t.ansi[15u64] == vt.Rgb.new(0xE0u8, 0xE2u8, 0xE7u8)
+}
+
+test "palette_for applies theme defaults and ANSI entries" {
+    let palette: vt.Palette = palette_for(desktop_theme())
+    assert palette.get(.Foreground) == vt.Rgb.new(0xD8u8, 0xDAu8, 0xDFu8)
+    assert palette.get(.Background) == vt.Rgb.new(0x00u8, 0x00u8, 0x1Bu8)
+    assert palette.get(.Cursor) == vt.Rgb.new(0xFFu8, 0xFFu8, 0xFFu8)
+    assert palette.get(.Palette(1u8)) == vt.Rgb.new(0xA6u8, 0x3Du8, 0x94u8)
+    assert palette.get(.Palette(15u8)) == vt.Rgb.new(0xE0u8, 0xE2u8, 0xE7u8)
+    assert palette.get(.Palette(208u8)) == vt.Rgb.new(0xFFu8, 0x87u8, 0x00u8)
+}
+
+test "config matches Kitty font, opacity and action set" {
+    assert FONT_FAMILY == "Hack Nerd Font Mono"
+    assert FONT_SIZE_PT == 19u32
+    assert alpha_byte(OPACITY_PERCENT) == 179u8
+    assert CURSOR_BLINK == false
+}
+
+test "zoom steps add one point and clamp to the safe range" {
+    assert font_size_for_zoom(0i32) == 19u32
+    assert font_size_for_zoom(1i32) == 20u32
+    assert font_size_for_zoom(2i32) == 21u32
+    assert font_size_for_zoom(-1i32) == 18u32
+    assert font_size_for_zoom(-100i32) == FONT_SIZE_MIN_PT
+    assert font_size_for_zoom(500i32) == FONT_SIZE_MAX_PT
+}
+
+test "surface background aliases the desktop theme" {
+    let t: Theme = desktop_theme()
+    assert SURFACE_BG_R == t.background.r
+    assert SURFACE_BG_G == t.background.g
+    assert SURFACE_BG_B == t.background.b
+}
+
+test "opacity resolves to the Kitty 70 percent alpha" {
+    assert alpha_byte(OPACITY_PERCENT) == 179u8
+    assert OPACITY_PERCENT == 70u8
+}

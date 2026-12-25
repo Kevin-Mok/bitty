@@ -45,7 +45,7 @@ EXIT_FAIL = 3
 EXIT_REFUSED = 4
 
 BG_ALPHA = 179
-BG_RGB = (21, 21, 21)
+BG_RGB = (0, 0, 19)
 PASTE_TEXT = "bitty-paste-42"
 MOUSE_CELL = (5, 3)  # col, row at the measured 16x32 Xvfb cell metrics
 
