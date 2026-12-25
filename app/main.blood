@@ -6,7 +6,9 @@
 /// demo (`BITTY_APPEARANCE_STEP_MS` sets the zoom delay), and
 /// `BITTY_SESSION_DEMO_MS=<ms>` runs the integrated shell/input session demo
 /// (`BITTY_SHELL` may pick another interactive program, `BITTY_PASTE_TEXT`
-/// with `BITTY_PASTE_MS` injects one demo bracketed paste).
+/// with `BITTY_PASTE_MS` injects one demo bracketed paste, `BITTY_TILES`
+/// opens that many Fibonacci panes and `BITTY_WINDOW_WIDTH`/`HEIGHT`
+/// override the window size so the golden-ratio tiling is observable).
 namespace bitty
 
 /// Release version: the one place the number lives.
@@ -57,6 +59,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             program: shell,
             paste_text: paste_text,
             paste_ms: demo_ms("BITTY_PASTE_MS"),
+            tiles: demo_ms("BITTY_TILES"),
+            width: demo_ms("BITTY_WINDOW_WIDTH").to_u32(),
+            height: demo_ms("BITTY_WINDOW_HEIGHT").to_u32(),
             ..default_session_options()
         }
         session_demo(session_demo_ms, options)

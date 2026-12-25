@@ -28,6 +28,9 @@ uint64_t bitty_x11_window(uint64_t handle);
 int32_t bitty_x11_mapped(uint64_t handle);
 int32_t bitty_x11_set_alpha(uint64_t handle, uint8_t alpha);
 
+/* Publish the focused shell title to i3 (WM_NAME and _NET_WM_NAME). */
+int32_t bitty_x11_set_title(uint64_t handle, const uint8_t *text, uint64_t len);
+
 /* Input queue scenarios: pop the oldest event and then read its fields. */
 uint32_t bitty_x11_input_pending(uint64_t handle);
 int32_t bitty_x11_input_next(uint64_t handle); /* kind, 0 when empty */

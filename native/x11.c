@@ -579,3 +579,29 @@ int32_t bitty_x11_set_autopaint(uint64_t handle, int32_t on) {
     c->autopaint = on != 0 ? 1 : 0;
     return 0;
 }
+
+/* Publish the focused shell title: WM_NAME for plain clients and
+   _NET_WM_NAME (UTF8_STRING) for i3's window list. Bounded to 256 bytes. */
+int32_t bitty_x11_set_title(uint64_t handle, const uint8_t *text, uint64_t len) {
+    BittyX11 *c = bitty_ctx(handle);
+    if (c == NULL || text == NULL) {
+        return 1;
+    }
+    if (len > 255u) {
+        len = 255u;
+    }
+    char name[256];
+    if (len > 0u) {
+        memcpy(name, text, (size_t)len);
+    }
+    name[len] = '\0';
+    XStoreName(c->dpy, c->win, name);
+    Atom utf8 = XInternAtom(c->dpy, "UTF8_STRING", False);
+    Atom net_name = XInternAtom(c->dpy, "_NET_WM_NAME", False);
+    if (utf8 != None && net_name != None) {
+        XChangeProperty(c->dpy, c->win, net_name, utf8, 8, PropModeReplace,
+                        (const unsigned char *)name, (int)len);
+    }
+    XFlush(c->dpy);
+    return 0;
+}

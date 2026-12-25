@@ -1,9 +1,11 @@
-/// Shell and input integration: an interactive Blood PTY session hosted in the
-/// window card's ARGB window, painted through the renderer card's Xft surface.
-/// The demo (wired from `main` through `BITTY_SESSION_DEMO_MS`) opens the window,
-/// measures glyph metrics, spawns the shell, routes X11 key, mouse and focus
-/// events into the PTY, feeds shell output into the VT emulator, writes terminal
-/// replies back to the PTY and reaps the child on every exit path.
+/// Shell and input integration: interactive Blood PTY sessions hosted in the
+/// window card's ARGB window and tiled by the Fibonacci layout card.
+///
+/// Every pane owns one PTY, one `bitty.View` and one `bitty.History`. The
+/// workspace keeps the plan's host shortcuts (Alt+W, Alt+P/N, Alt+H/J/K/L,
+/// Alt+A, Alt+Q, Ctrl+Left/Right, Ctrl+Shift+R), a one-line rename prompt,
+/// click-to-focus and a focused-shell title published through i3. All children
+/// are reaped on every exit path.
 namespace bitty
 
 pub const SESSION_OK: u8 = 0u8
@@ -17,15 +19,57 @@ pub const SESSION_CLIPBOARD_FAILED: u8 = 6u8
 /// The session a demo run starts. `program` defaults to the plan's Fish shell;
 /// tests pin it, and `main` may override the program through `BITTY_SHELL`.
 /// `paste_text`/`paste_ms` inject one demo paste after the spawn so the
-/// bracketed-paste path can be proven end to end.
+/// bracketed-paste path can be proven end to end. `tiles` is the initial
+/// Fibonacci pane count and `width`/`height` override the window spec.
 pub struct SessionOptions {
     program: str = "fish",
     paste_text: str = "",
     paste_ms: u64 = 0u64,
+    tiles: u64 = 1u64,
+    width: u32 = 0u32,
+    height: u32 = 0u32,
 }
 
 pub fn default_session_options() -> SessionOptions {
     SessionOptions {}
+}
+
+/// One tiled shell: stable tab id (for ordering), its PTY, its emulator view
+/// and its drag/scroll/clipboard state.
+pub struct Pane {
+    id: u64
+    pty: pty.Pty
+    view: View
+    hist: History
+}
+
+/// The whole tiling: tab order and names, PTY panes keyed by tab id, the full
+/// window surface template, the last computed layout and rename state.
+pub struct Workspace {
+    tabs: Tabs
+    panes: Vec<Pane>
+    window: u64
+    render: u64
+    surface: Surface
+    layout: Layout
+    clipboard: u64
+    strip_h: u32
+    program: str
+    renaming: bool
+    rename_buf: std.bytes.Bytes
+}
+
+/// One X11 input event copied out of `native/x11.c`, so the workspace can
+/// process it without holding the C queue open.
+@derive(Copy)
+priv struct InputEvent {
+    kind: u32
+    keysym: u32
+    mods: u32
+    button: u32
+    x: i32
+    y: i32
+    state: i32
 }
 
 @derive(Copy)
@@ -58,9 +102,9 @@ priv fn write_pty(mut p: pty.Pty, bytes: std.bytes.Bytes) -> bool needs { pty.Pt
     }
 }
 
-/// Forward any demo stdin bytes to the PTY. The session check pipes a typed
-/// command in and requires the shell to create a file, so this path is real
-/// input, not a synthetic self-test. A closed stdin is not an error.
+/// Forward any demo stdin bytes to the focused PTY. The session check pipes a
+/// typed command in and requires the shell to create a file, so this path is
+/// real input, not a synthetic self-test. A closed stdin is not an error.
 priv fn feed_stdin(mut p: pty.Pty) -> bool needs { pty.PtySys, std.os.Libc } {
     let fds: std.os.PollBatch = std.os.poll_batch(0i32, std.os.POLLIN)
     let ready: i32 = try {
@@ -91,138 +135,7 @@ priv fn feed_stdin(mut p: pty.Pty) -> bool needs { pty.PtySys, std.os.Libc } {
     }
 }
 
-/// Drain the window's queued X11 input events. At most 64 events per pump so a
-/// paste storm cannot starve shell output. Host actions (scrollback, selection,
-/// copy, paste) stay in Bitty; only `.Send` events reach the PTY. Returns -1 on
-/// a PTY failure, 1 when the host changed and needs a repaint, 0 otherwise.
-priv fn route_input(mut p: pty.Pty, mut v: View, mut h: History, handle: u64) -> i32
-    needs { native.X11, native.Clipboard, pty.PtySys, std.os.Libc } {
-    let n: u64 = 0u64
-    let changed: bool = false
-    let tracking: bool = match v.term.modes().mouse_tracking {
-        .None => false,
-        _ => true,
-    }
-    while n < 64u64 {
-        let kind: i32 = native.X11.input_next(handle)
-        if kind == 0i32 {
-            break
-        }
-        let keysym: u32 = native.X11.input_keysym(handle)
-        let mods: u32 = native.X11.input_mods(handle)
-        let button: u32 = native.X11.input_button(handle)
-        let x: i32 = native.X11.input_x(handle)
-        let y: i32 = native.X11.input_y(handle)
-        let bar: Option<Scrollbar> = scrollbar_for(v.term.scrollback_len(),
-            v.term.viewport_offset(), v.surface.rows, v.surface.height,
-            v.surface.cell_w, v.surface.cell_h)
-        let skip: bool = false
-        if !tracking {
-            if kind.to_u32() == INPUT_BUTTON && button == 1u32 {
-                match bar {
-                    .Some(b) => if b.hit(x, v.surface.width) {
-                        if h.begin_scrollbar(y, b) {
-                            changed = true
-                        }
-                        skip = true
-                    },
-                    .None => {},
-                }
-            } else if kind.to_u32() == INPUT_MOTION && h.scrollbar_grabbing() {
-                match bar {
-                    .Some(b) => {
-                        if h.drag_scrollbar(mut v.term, y, b) {
-                            changed = true
-                        }
-                        skip = true
-                    },
-                    .None => {},
-                }
-            } else if kind.to_u32() == INPUT_RELEASE && button == 1u32
-                && h.scrollbar_grabbing() {
-                let _ = h.end_scrollbar()
-                skip = true
-            }
-        }
-        if skip {
-            n += 1u64
-            continue
-        }
-        let action: HostAction = host_action(kind.to_u32(), keysym, mods, button, tracking)
-        match action {
-            .Send => {
-                let encoded: std.bytes.Bytes = event_bytes(
-                    v.term,
-                    kind.to_u32(),
-                    keysym,
-                    mods,
-                    button,
-                    x,
-                    y,
-                    native.X11.input_state(handle),
-                    v.surface.cell_w,
-                    v.surface.cell_h,
-                )
-                if !write_pty(mut p, encoded) {
-                    return -1i32
-                }
-                if kind.to_u32() == INPUT_KEY && key_input_scrolls_back(mut v.term) {
-                    changed = true
-                }
-            },
-            .Scroll(target) => {
-                if scroll_history(mut v.term, target) {
-                    changed = true
-                }
-            },
-            .BeginSelection => {
-                let point: CellPoint = cell_at(x, y, v.surface.cell_w, v.surface.cell_h,
-                    v.surface.rows, v.surface.cols)
-                if h.begin(mut v.term, point, std.perf.now_ns()) {
-                    changed = true
-                }
-            },
-            .ExtendSelection => {
-                let point: CellPoint = cell_at(x, y, v.surface.cell_w, v.surface.cell_h,
-                    v.surface.rows, v.surface.cols)
-                if h.extend(mut v.term, point) {
-                    changed = true
-                }
-            },
-            .FinishSelection => {
-                let point: CellPoint = cell_at(x, y, v.surface.cell_w, v.surface.cell_h,
-                    v.surface.rows, v.surface.cols)
-                let _ = h.extend(mut v.term, point)
-                let _ = h.finish(v.term)
-                changed = true
-            },
-            .Copy => {
-                if h.copy_key(mut v.term) {
-                    changed = true
-                }
-            },
-            .PastePrimary => {
-                let text: str = h.paste(CLIP_PRIMARY)
-                let pasted: std.bytes.Bytes = v.term.encode_paste(text)
-                if !write_pty(mut p, pasted) {
-                    return -1i32
-                }
-            },
-            .PasteClipboard => {
-                let text: str = h.paste(CLIP_CLIPBOARD)
-                let pasted: std.bytes.Bytes = v.term.encode_paste(text)
-                if !write_pty(mut p, pasted) {
-                    return -1i32
-                }
-            },
-            .Ignore => {},
-        }
-        n += 1u64
-    }
-    if changed { 1i32 } else { 0i32 }
-}
-
-/// Write every VT protocol reply (CPR, DA, DECRQM, color scheme) to the PTY.
+/// Write every VT protocol reply (CPR, DA, DECRQM, color scheme) to its PTY.
 priv fn route_replies(mut p: pty.Pty, mut view: View) -> bool
     needs { pty.PtySys, std.os.Libc } {
     let events: std.Vec<vt.Event> = std.Vec.new<vt.Event>()
@@ -238,48 +151,528 @@ priv fn route_replies(mut p: pty.Pty, mut view: View) -> bool
     true
 }
 
-/// Resize the PTY and the VT grid from the measured cell metrics.
-priv fn resize_session(mut p: pty.Pty, mut view: View, width: u32, height: u32) -> bool
-    needs { native.Renderer, pty.PtySys, std.os.Libc } {
-    view.resize(width, height)
-    let size: pty.WinSize = pty.WinSize.new(
-        view.surface.rows.to_u16(),
-        view.surface.cols.to_u16(),
-    )
-    try {
-        p.resize(size)?
-        true
+/// Index into `panes` for tab slot `tab_index`, matched by stable id.
+priv fn pane_for(ws: Workspace, tab_index: u64) -> Option<u64> {
+    let id: u64 = match Tabs.id_at(ws.tabs, tab_index) {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    let i: u64 = 0u64
+    while i < ws.panes.len() {
+        if ws.panes[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Index into `panes` for the focused tab.
+priv fn focused_pane(ws: Workspace) -> Option<u64> {
+    let id: u64 = match Tabs.focused_id(ws.tabs) {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    let i: u64 = 0u64
+    while i < ws.panes.len() {
+        if ws.panes[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Recount every pane's rectangle, PTY grid and focus frame from the current
+/// layout. Stacked shells share the remaining rectangle; only the focused one
+/// is painted by `render_all`.
+priv fn reflow(mut ws: Workspace) -> bool needs { pty.PtySys } {
+    let count: u64 = ws.tabs.count()
+    ws.strip_h = if Tabs.show_strip(ws.tabs) { ws.surface.cell_h } else { 0u32 }
+    let content_h: u32 = if ws.surface.height <= ws.strip_h {
+        0u32
+    } else {
+        ws.surface.height - ws.strip_h
+    }
+    let laid: Layout = fibonacci_layout(ws.surface.width, content_h, count,
+        ws.surface.cell_w, ws.surface.cell_h)
+    ws.layout = Layout.inset(laid, 0u32, ws.strip_h)
+    let t: u64 = 0u64
+    while t < count {
+        match pane_for(ws, t) {
+            .Some(pi) => {
+                let rect: Rect = ws.layout.rect(t)
+                let frame: FocusFrame = if count <= 1u64 {
+                    .Off
+                } else if t == ws.tabs.focus {
+                    .Focused
+                } else {
+                    .Unfocused
+                }
+                ws.panes[pi].view.focus_frame(frame)
+                ws.panes[pi].view.place(rect)
+                let size: pty.WinSize = pty.WinSize.new(
+                    ws.panes[pi].view.surface.rows.to_u16(),
+                    ws.panes[pi].view.surface.cols.to_u16(),
+                )
+                try {
+                    ws.panes[pi].pty.resize(size)?
+                } catch {
+                    std.sys.IoError { .. } => return false,
+                }
+            },
+            .None => {},
+        }
+        t += 1u64
+    }
+    true
+}
+
+/// Publish the focused shell name to i3.
+priv fn publish_title(ws: Workspace) -> bool needs { native.X11 } {
+    native.X11.set_title(ws.window, Tabs.title(ws.tabs)) == 0i32
+}
+
+/// Spawn a shell for the newest tab into its freshly computed rectangle.
+priv fn add_pane(mut ws: Workspace) -> bool
+    needs { native.X11, native.Renderer, pty.PtySys, std.os.Libc } {
+    let label: str = program_name(ws.program)
+    let id: u64 = Tabs.add(mut ws.tabs, label)
+    let _ = reflow(mut ws)
+    let rect: Rect = ws.layout.rect(Tabs.focus(ws.tabs))
+    let view: View = View.create_tile(ws.surface, rect)
+    let id_text: std.bytes.Bytes = std.bytes.Bytes.new()
+    id_text.push_u64(id)
+    let overlay: Vec<(str, str)> = Vec.new<(str, str)>()
+    overlay.push(("BITTY_PANE", id_text.to_str() ?? "0"))
+    let spawned: pty.Pty = try {
+        pty.Pty.spawn(
+            ws.program,
+            [],
+            pty.SpawnOptions {
+                env: pty.EnvPolicy.Overlay(overlay),
+                size: pty.WinSize.new(
+                    view.surface.rows.to_u16(),
+                    view.surface.cols.to_u16(),
+                ),
+            },
+        )?
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { .. } => {
+            let _ = Tabs.close(mut ws.tabs, Tabs.focus(ws.tabs))
+            let _ = reflow(mut ws)
+            return false
+        },
+    }
+    ws.panes.push(Pane {
+        id,
+        pty: spawned,
+        view,
+        hist: History.create(ws.clipboard),
+    })
+    let _ = reflow(mut ws)
+    let _ = publish_title(ws)
+    true
+}
+
+/// Take one pane out of the vector by index; `.None` when the index is gone.
+priv fn take_pane(mut ws: Workspace, index: u64) -> Option<Pane> {
+    try {
+        return .Some(std.Vec.swap_remove(mut ws.panes, index)?)
+    } catch {
+        std.NotFound { .. } => return .None,
     }
 }
 
-/// Runs the spawned shell until the hold expires, the window is closed, or the
-/// shell exits. Always closes the PTY and reaps the child, then frees the
-/// renderer surface and closes the window. Never returns with a live child.
-priv fn run_session(move p: pty.Pty, surface: Surface, hold_ms: u64,
-                    clipboard: u64, paste_text: str, paste_ms: u64) -> u8
+/// Close tab slot `index`, reap its child and reflow the rest. Returns false
+/// when the slot is unknown; closing the last shell leaves an empty workspace.
+priv fn close_tab(mut ws: Workspace, index: u64) -> bool
+    needs { native.X11, pty.PtySys, std.os.Libc } {
+    let id: u64 = match Tabs.id_at(ws.tabs, index) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    let _ = Tabs.close(mut ws.tabs, index)
+    let pi: u64 = 0u64
+    while pi < ws.panes.len() {
+        if ws.panes[pi].id == id {
+            match take_pane(mut ws, pi) {
+                .Some(dead) => {
+                    let Pane { id: _, pty: child, view: _, hist: _ } = move dead
+                    let status: pty.ExitStatus = pty.Pty.close(move child)
+                    if status is .Unknown {
+                        return false
+                    }
+                },
+                .None => {},
+            }
+            break
+        }
+        pi += 1u64
+    }
+    let _ = reflow(mut ws)
+    let _ = publish_title(ws)
+    true
+}
+
+/// Open the rename prompt with an empty buffer: typing replaces the title.
+priv fn begin_rename(mut ws: Workspace) -> bool {
+    ws.rename_buf.clear()
+    ws.renaming = true
+    true
+}
+
+/// Commit the rename buffer to the focused tab and i3.
+priv fn finish_rename(mut ws: Workspace) -> bool needs { native.X11 } {
+    let name: str = ws.rename_buf.to_str() ?? ""
+    ws.renaming = false
+    if name.len == 0u64 {
+        return true
+    }
+    Tabs.rename(mut ws.tabs, ws.tabs.focus, name)
+    let _ = publish_title(ws)
+    true
+}
+
+/// Append one typed codepoint to the rename buffer; controls are ignored.
+priv fn rename_type(mut ws: Workspace, keysym: u32) {
+    match key_from_keysym(keysym) {
+        .Some(vt.Key.Char(cp)) => if cp >= 0x20u32 {
+            ws.rename_buf.push_str(std.text.from_scalar(cp))
+        },
+        _ => {},
+    }
+}
+
+/// Collect at most 64 queued X11 events per pump so a paste storm cannot
+/// starve shell output.
+priv fn collect_events(handle: u64) -> std.Vec<InputEvent> needs { native.X11 } {
+    let out: std.Vec<InputEvent> = std.Vec.new<InputEvent>()
+    let n: u64 = 0u64
+    while n < 64u64 {
+        let kind: i32 = native.X11.input_next(handle)
+        if kind == 0i32 {
+            break
+        }
+        out.push(InputEvent {
+            kind: kind.to_u32(),
+            keysym: native.X11.input_keysym(handle),
+            mods: native.X11.input_mods(handle),
+            button: native.X11.input_button(handle),
+            x: native.X11.input_x(handle),
+            y: native.X11.input_y(handle),
+            state: native.X11.input_state(handle),
+        })
+        n += 1u64
+    }
+    out
+}
+
+/// True when the pixel lies in the focused pane's rectangle; clicks outside
+/// clamp to the focused pane (selection drags may leave the tile).
+priv fn pane_local(ws: Workspace, x: i32, y: i32) -> (i32, i32) {
+    let rect: Rect = ws.layout.rect(Tabs.focus(ws.tabs))
+    (x - rect.x.to_i32(), y - rect.y.to_i32())
+}
+
+/// Apply one host action to the focused pane: selection, clipboard, scroll or
+/// plain PTY bytes. Returns -1 on PTY failure, 1 when the host changed.
+/// The history state is copied out before the view is borrowed, then written
+/// back, because both live inside the same pane.
+priv fn apply_focused(mut ws: Workspace, ev: InputEvent, action: HostAction) -> i32
+    needs { native.X11, native.Clipboard, pty.PtySys, std.os.Libc } {
+    let pi: u64 = match focused_pane(ws) {
+        .Some(pi) => pi,
+        .None => return 0i32,
+    }
+    let h: History = ws.panes[pi].hist.clone()
+    let tracking: bool = match ws.panes[pi].view.term.modes().mouse_tracking {
+        .None => false,
+        _ => true,
+    }
+    let (x, y) = pane_local(ws, ev.x, ev.y)
+    let bar: Option<Scrollbar> = scrollbar_for(ws.panes[pi].view.term.scrollback_len(),
+        ws.panes[pi].view.term.viewport_offset(), ws.panes[pi].view.surface.rows,
+        ws.panes[pi].view.surface.height, ws.panes[pi].view.surface.cell_w,
+        ws.panes[pi].view.surface.cell_h)
+    if ev.kind == INPUT_BUTTON && ev.button == 1u32 && !tracking {
+        match bar {
+            .Some(b) => if b.hit(x, ws.panes[pi].view.surface.width) {
+                if h.begin_scrollbar(y, b) {
+                    ws.panes[pi].hist = h
+                    return 1i32
+                }
+                return 0i32
+            },
+            .None => {},
+        }
+    } else if ev.kind == INPUT_MOTION && h.scrollbar_grabbing() {
+        match bar {
+            .Some(b) => {
+                if h.drag_scrollbar(mut ws.panes[pi].view.term, y, b) {
+                    ws.panes[pi].hist = h
+                    return 1i32
+                }
+                return 0i32
+            },
+            .None => {},
+        }
+    } else if ev.kind == INPUT_RELEASE && ev.button == 1u32
+        && h.scrollbar_grabbing() {
+        let _ = h.end_scrollbar()
+        ws.panes[pi].hist = h
+        return 0i32
+    }
+    match action {
+        .Send => {
+            let encoded: std.bytes.Bytes = event_bytes(
+                ws.panes[pi].view.term,
+                ev.kind,
+                ev.keysym,
+                ev.mods,
+                ev.button,
+                x,
+                y,
+                ev.state,
+                ws.panes[pi].view.surface.cell_w,
+                ws.panes[pi].view.surface.cell_h,
+            )
+            if !write_pty(mut ws.panes[pi].pty, encoded) {
+                return -1i32
+            }
+            if ev.kind == INPUT_KEY && key_input_scrolls_back(mut ws.panes[pi].view.term) {
+                return 1i32
+            }
+            0i32
+        },
+        .Scroll(target) => if scroll_history(mut ws.panes[pi].view.term, target) { 1i32 } else { 0i32 },
+        .BeginSelection => {
+            let point: CellPoint = cell_at(x, y, ws.panes[pi].view.surface.cell_w,
+                ws.panes[pi].view.surface.cell_h, ws.panes[pi].view.surface.rows,
+                ws.panes[pi].view.surface.cols)
+            let moved: bool = h.begin(mut ws.panes[pi].view.term, point, std.perf.now_ns())
+            ws.panes[pi].hist = h
+            if moved { 1i32 } else { 0i32 }
+        },
+        .ExtendSelection => {
+            let point: CellPoint = cell_at(x, y, ws.panes[pi].view.surface.cell_w,
+                ws.panes[pi].view.surface.cell_h, ws.panes[pi].view.surface.rows,
+                ws.panes[pi].view.surface.cols)
+            let moved: bool = h.extend(mut ws.panes[pi].view.term, point)
+            ws.panes[pi].hist = h
+            if moved { 1i32 } else { 0i32 }
+        },
+        .FinishSelection => {
+            let point: CellPoint = cell_at(x, y, ws.panes[pi].view.surface.cell_w,
+                ws.panes[pi].view.surface.cell_h, ws.panes[pi].view.surface.rows,
+                ws.panes[pi].view.surface.cols)
+            let _ = h.extend(mut ws.panes[pi].view.term, point)
+            let _ = h.finish(ws.panes[pi].view.term)
+            1i32
+        },
+        .Copy => if h.copy_key(mut ws.panes[pi].view.term) { 1i32 } else { 0i32 },
+        .PastePrimary => {
+            let text: str = h.paste(CLIP_PRIMARY)
+            let pasted: std.bytes.Bytes = ws.panes[pi].view.term.encode_paste(text)
+            if !write_pty(mut ws.panes[pi].pty, pasted) {
+                return -1i32
+            }
+            0i32
+        },
+        .PasteClipboard => {
+            let text: str = h.paste(CLIP_CLIPBOARD)
+            let pasted: std.bytes.Bytes = ws.panes[pi].view.term.encode_paste(text)
+            if !write_pty(mut ws.panes[pi].pty, pasted) {
+                return -1i32
+            }
+            0i32
+        },
+        _ => 0i32,
+    }
+}
+
+/// Apply one queued event: rename input wins while the prompt is open, then
+/// tab shortcuts, then the focused pane's host action or PTY bytes. Clicks
+/// inside another tile focus it first.
+priv fn apply_event(mut ws: Workspace, ev: InputEvent) -> i32
     needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc } {
-    let handle: u64 = surface.window
+    if ws.renaming {
+        if ev.kind != INPUT_KEY {
+            return 0i32
+        }
+        if ev.keysym == 0xFF0Du32 {
+            let _ = finish_rename(mut ws)
+            return 1i32
+        }
+        if ev.keysym == 0xFF1Bu32 {
+            ws.renaming = false
+            return 1i32
+        }
+        if (ev.mods & (MOD_CTRL | MOD_ALT)) != 0u32 {
+            return 0i32
+        }
+        if ev.keysym == 0xFF08u32 {
+            if ws.rename_buf.len() > 0u64 {
+                std.bytes.Bytes.truncate(mut ws.rename_buf, ws.rename_buf.len() - 1u64)
+            }
+            return 1i32
+        }
+        rename_type(mut ws, ev.keysym)
+        return 1i32
+    }
+    if ev.kind == INPUT_BUTTON && ev.button == 1u32 {
+        match ws.layout.hit(ev.x, ev.y) {
+            .Some(tile) => {
+                if tile < ws.tabs.count() && tile != Tabs.focus(ws.tabs) {
+                    if Tabs.focus_index(mut ws.tabs, tile) {
+                        let _ = reflow(mut ws)
+                        let _ = publish_title(ws)
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    let action: HostAction = host_action(
+        ev.kind,
+        ev.keysym,
+        ev.mods,
+        ev.button,
+        match focused_pane(ws) {
+            .Some(pi) => match ws.panes[pi].view.term.modes().mouse_tracking {
+                .None => false,
+                _ => true,
+            },
+            .None => false,
+        },
+    )
+    match action {
+        .NewTab => if add_pane(mut ws) { 1i32 } else { -1i32 },
+        .CloseTab => {
+            if close_tab(mut ws, Tabs.focus(ws.tabs)) { 1i32 } else { -1i32 }
+        },
+        .RenameTab => if begin_rename(mut ws) { 1i32 } else { 0i32 },
+        .FocusPrev => if Tabs.focus_prev(mut ws.tabs) {
+            let _ = reflow(mut ws)
+            let _ = publish_title(ws)
+            1i32
+        } else { 0i32 },
+        .FocusNext => if Tabs.focus_next(mut ws.tabs) {
+            let _ = reflow(mut ws)
+            let _ = publish_title(ws)
+            1i32
+        } else { 0i32 },
+        .FocusLeft => if Tabs.focus_dir(mut ws.tabs, .FocusLeft, ws.layout) {
+            let _ = reflow(mut ws)
+            let _ = publish_title(ws)
+            1i32
+        } else { 0i32 },
+        .FocusRight => if Tabs.focus_dir(mut ws.tabs, .FocusRight, ws.layout) {
+            let _ = reflow(mut ws)
+            let _ = publish_title(ws)
+            1i32
+        } else { 0i32 },
+        .FocusUp => if Tabs.focus_dir(mut ws.tabs, .FocusUp, ws.layout) {
+            let _ = reflow(mut ws)
+            let _ = publish_title(ws)
+            1i32
+        } else { 0i32 },
+        .FocusDown => if Tabs.focus_dir(mut ws.tabs, .FocusDown, ws.layout) {
+            let _ = reflow(mut ws)
+            let _ = publish_title(ws)
+            1i32
+        } else { 0i32 },
+        .MoveTabLeft => if Tabs.move_focus(mut ws.tabs, -1i64) {
+            let _ = reflow(mut ws)
+            let _ = publish_title(ws)
+            1i32
+        } else { 0i32 },
+        .MoveTabRight => if Tabs.move_focus(mut ws.tabs, 1i64) {
+            let _ = reflow(mut ws)
+            let _ = publish_title(ws)
+            1i32
+        } else { 0i32 },
+        _ => apply_focused(mut ws, ev, action),
+    }
+}
+
+/// Paint every visible tile: all tiled panes plus the focused stacked pane.
+priv fn render_all(mut ws: Workspace, force: bool) -> bool needs { native.Renderer } {
+    let ok: bool = true
+    let t: u64 = 0u64
+    while t < ws.tabs.count() {
+        let visible: bool = !ws.layout.stacked() || t < ws.layout.stacked_from()
+            || t == ws.tabs.focus
+        if visible {
+            match pane_for(ws, t) {
+                .Some(pi) => {
+                    let (_, painted) = ws.panes[pi].view.render(force)
+                    if !painted {
+                        ok = false
+                    }
+                },
+                .None => {},
+            }
+        }
+        t += 1u64
+    }
+    ok
+}
+
+/// Paint the tab strip when several shells are tiled.
+priv fn paint_strip(mut ws: Workspace) -> bool needs { native.Renderer } {
+    if ws.strip_h == 0u32 {
+        return true
+    }
+    let names: std.Vec<str> = std.Vec.new<str>()
+    let i: u64 = 0u64
+    while i < ws.tabs.count() {
+        names.push(Tabs.name_at(ws.tabs, i))
+        i += 1u64
+    }
+    paint_tab_strip(ws.surface, names, ws.tabs.focus)
+}
+
+/// One-line rename prompt over the focused tile's bottom row. Drawn after all
+/// panes so terminal repaint cannot hide it.
+priv fn draw_rename(mut ws: Workspace) needs { native.Renderer } {
+    if !ws.renaming {
+        return
+    }
+    let rect: Rect = ws.layout.rect(Tabs.focus(ws.tabs))
+    if rect.h < ws.surface.cell_h || rect.w < ws.surface.cell_w {
+        return
+    }
+    let y: u32 = rect.y + rect.h - ws.surface.cell_h
+    let theme: Theme = desktop_theme()
+    let _ = native.Renderer.fill(ws.render, rect.x, y, rect.w, ws.surface.cell_h,
+        argb(0xFFu8, theme.background.r, theme.background.g, theme.background.b))
+    let label: std.bytes.Bytes = std.bytes.Bytes.new()
+    label.push_str("Rename: ")
+    label.push_str(ws.rename_buf.to_str() ?? "")
+    let _ = native.Renderer.text(ws.render, rect.x + 8u32, y + ws.surface.ascent,
+        argb(0xFFu8, theme.cursor.r, theme.cursor.g, theme.cursor.b), label.view_of())
+    let _ = native.Renderer.flush(ws.render)
+}
+
+/// Runs the tiled shells until the hold expires, the window is closed, or the
+/// last shell exits. Always closes every PTY and reaps every child.
+priv fn run_workspace(move ws: Workspace, hold_ms: u64, paste_text: str, paste_ms: u64) -> u8
+    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc } {
+    let handle: u64 = ws.window
     let _ = native.X11.set_autopaint(handle, 0i32)
-    let view: View = View.create(surface)
-    let hist: History = History.create(clipboard)
-    let (start_rows, painted) = view.render(true)
-    let _ = start_rows
-    if !painted {
-        let failed: pty.ExitStatus = pty.Pty.close(move p)
-        let _ = failed
-        let _ = clipboard_close(clipboard)
-        let _ = native.X11.set_autopaint(handle, 1i32)
+    let _ = reflow(mut ws)
+    let _ = publish_title(ws)
+    if !render_all(mut ws, true) {
+        let _ = destroy(move ws)
         return SESSION_IO_FAILED
     }
     let started: u64 = std.perf.now_ns()
     let deadline: u64 = started + hold_ms * 1_000_000u64
-    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pasted: bool = paste_text.len == 0u64 || paste_ms == 0u64
     let outcome: u8 = SESSION_OK
     let running: bool = true
-    let pasted: bool = paste_text.len == 0u64 || paste_ms == 0u64
-    while running && std.perf.now_ns() < deadline {
+    while running && std.perf.now_ns() < deadline && ws.tabs.count() > 0u64 {
         let forced: bool = false
         let held: i32 = native.X11.hold(handle, 10u32)
         if held == 3i32 {
@@ -289,101 +682,189 @@ priv fn run_session(move p: pty.Pty, surface: Surface, hold_ms: u64,
             outcome = SESSION_IO_FAILED
             break
         }
-        if !hist.pump() {
-            outcome = SESSION_IO_FAILED
+        let t: u64 = 0u64
+        while t < ws.panes.len() {
+            if !ws.panes[t].hist.pump() {
+                outcome = SESSION_IO_FAILED
+                running = false
+                break
+            }
+            t += 1u64
+        }
+        if !running {
             break
         }
         let repaint: bool = native.X11.damage(handle) > 0u32
         let geometry: u64 = native.X11.geometry(handle)
         let width: u32 = (geometry >> 32u64).to_u32()
         let height: u32 = (geometry & 0xFFFF_FFFFu64).to_u32()
-        if width != view.surface.width || height != view.surface.height {
-            if !resize_session(mut p, mut view, width, height) {
+        if width != ws.surface.width || height != ws.surface.height {
+            ws.surface.width = width
+            ws.surface.height = height
+            let (cols, rows) = grid_for_metrics(width, height, ws.surface.cell_w, ws.surface.cell_h)
+            ws.surface.cols = cols.to_u64()
+            ws.surface.rows = rows.to_u64()
+            if native.Renderer.resize(ws.render, width, height) != 0i32 {
                 outcome = SESSION_IO_FAILED
                 break
             }
-        }
-        let routed: i32 = route_input(mut p, mut view, mut hist, handle)
-        if routed < 0i32 {
-            outcome = SESSION_IO_FAILED
-            break
-        }
-        if routed > 0i32 {
+            let _ = reflow(mut ws)
             forced = true
         }
-        if !pasted && std.perf.now_ns() - started >= paste_ms * 1_000_000u64 {
-            let pasted_bytes: std.bytes.Bytes = view.term.encode_paste(paste_text)
-            if !write_pty(mut p, pasted_bytes) {
+        let events: std.Vec<InputEvent> = collect_events(handle)
+        let e: u64 = 0u64
+        while e < events.len() {
+            let rc: i32 = apply_event(mut ws, events[e])
+            if rc < 0i32 {
                 outcome = SESSION_IO_FAILED
+                running = false
                 break
+            }
+            if rc > 0i32 {
+                forced = true
+            }
+            if ws.tabs.count() == 0u64 {
+                running = false
+                break
+            }
+            e += 1u64
+        }
+        if !running {
+            break
+        }
+        if !pasted && std.perf.now_ns() - started >= paste_ms * 1_000_000u64 {
+            match focused_pane(ws) {
+                .Some(pi) => {
+                    let pasted_bytes: std.bytes.Bytes = ws.panes[pi].view.term.encode_paste(paste_text)
+                    if !write_pty(mut ws.panes[pi].pty, pasted_bytes) {
+                        outcome = SESSION_IO_FAILED
+                        break
+                    }
+                },
+                .None => {},
             }
             pasted = true
         }
-        let reads: u64 = 0u64
-        while reads < 16u64 {
-            rx.clear()
-            match read_session(mut p, mut rx) {
-                .Bytes(_) => {
-                    view.feed(rx)
-                    if !route_replies(mut p, mut view) {
-                        outcome = SESSION_IO_FAILED
-                        running = false
+        // Drain every PTY so background shells never stall on a full buffer.
+        let dead: std.Vec<u64> = std.Vec.new<u64>()
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let p: u64 = 0u64
+        while p < ws.panes.len() {
+            let reads: u64 = 0u64
+            let gone: bool = false
+            let failed: bool = false
+            while reads < 16u64 {
+                rx.clear()
+                match read_session(mut ws.panes[p].pty, mut rx) {
+                    .Bytes(_) => {
+                        ws.panes[p].view.feed(rx)
+                        if !route_replies(mut ws.panes[p].pty, mut ws.panes[p].view) {
+                            failed = true
+                            break
+                        }
+                        reads += 1u64
+                    },
+                    .TimedOut => break,
+                    .Eof => {
+                        gone = true
                         break
-                    }
-                    reads += 1u64
-                },
-                .TimedOut => break,
-                .Eof => {
-                    running = false
-                    break
-                },
-                .Failed => {
-                    outcome = SESSION_IO_FAILED
-                    running = false
-                    break
-                },
+                    },
+                    .Failed => {
+                        failed = true
+                        break
+                    },
+                }
             }
+            if failed {
+                outcome = SESSION_IO_FAILED
+                running = false
+                break
+            }
+            if gone {
+                dead.push(ws.panes[p].id)
+            }
+            p += 1u64
         }
-        if running && !feed_stdin(mut p) {
+        if !running {
+            break
+        }
+        let d: u64 = 0u64
+        while d < dead.len() {
+            let idx: u64 = 0u64
+            let found: bool = false
+            while idx < ws.tabs.count() {
+                match Tabs.id_at(ws.tabs, idx) {
+                    .Some(id) => if id == dead[d] {
+                        found = true
+                        break
+                    },
+                    .None => {},
+                }
+                idx += 1u64
+            }
+            if found {
+                let _ = close_tab(mut ws, idx)
+            }
+            d += 1u64
+        }
+        match focused_pane(ws) {
+            .Some(pi) => if !feed_stdin(mut ws.panes[pi].pty) {
+                outcome = SESSION_IO_FAILED
+                break
+            },
+            .None => {},
+        }
+        if !render_all(mut ws, repaint || forced) {
             outcome = SESSION_IO_FAILED
             break
         }
-        if running {
-            let (drawn, painted_frame) = view.render(repaint || forced)
-            let _ = drawn
-            if !painted_frame {
-                outcome = SESSION_IO_FAILED
-                break
-            }
+        if !paint_strip(mut ws) {
+            outcome = SESSION_IO_FAILED
+            break
+        }
+        draw_rename(mut ws)
+        if ws.tabs.count() == 0u64 {
+            running = false
         }
     }
-    let status: pty.ExitStatus = pty.Pty.close(move p)
-    let surface_closed: i32 = native.Renderer.close(view.surface.render)
-    let clipboard_closed: bool = clipboard_close(clipboard)
-    let _ = native.X11.set_autopaint(handle, 1i32)
-    let closed: i32 = native.X11.close(handle)
-    if surface_closed != 0i32 || closed != 0i32 || !clipboard_closed {
+    if !destroy(move ws) {
         return SESSION_CLOSE_FAILED
     }
-    if outcome != SESSION_OK {
-        return outcome
-    }
-    if status is .Unknown {
-        return SESSION_CLOSE_FAILED
-    }
-    SESSION_OK
+    outcome
 }
 
-/// Demo entry: open the window and Xft surface, spawn the requested shell behind
-/// a PTY sized to the measured grid, and run until `hold_ms` expires or the
-/// shell exits.
+/// Consume the workspace: reap every child, then free the render surface,
+/// clipboard owner and window. The vector `drain_with` moves each pane into
+/// the closure so linear PTY handles are disposed exactly once.
+priv fn destroy(move ws: Workspace) -> bool
+    needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc } {
+    let Workspace {
+        tabs: _, panes, window, render, surface: _, layout: _,
+        clipboard: clip, strip_h: _, program: _, renaming: _, rename_buf: _,
+    } = move ws
+    std.Vec.drain_with(move panes, |move dead: Pane| {
+        let Pane { id: _, pty: child, view: _, hist: _ } = move dead
+        let _ = pty.Pty.close(move child)
+    })
+    let surface_closed: i32 = native.Renderer.close(render)
+    let clipboard_closed: bool = clipboard_close(clip)
+    let _ = native.X11.set_autopaint(window, 1i32)
+    let closed: i32 = native.X11.close(window)
+    surface_closed == 0i32 && closed == 0i32 && clipboard_closed
+}
+
+/// Demo entry: open the window and Xft surface, spawn `tiles` shells behind
+/// PTYs sized to their Fibonacci rectangles, and run until `hold_ms` expires
+/// or the last shell exits.
 pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
     needs { native.X11, native.Renderer, native.Clipboard, pty.PtySys, std.os.Libc } {
     let spec = default_spec()
+    let width: u32 = if options.width == 0u32 { spec.width } else { options.width }
+    let height: u32 = if options.height == 0u32 { spec.height } else { options.height }
     let shell: str = if options.program.len == 0u64 { "fish" } else { options.program }
     let window: u64 = native.X11.create(
-        spec.width,
-        spec.height,
+        width,
+        height,
         alpha_byte(spec.alpha_percent),
         BACKGROUND_R,
         BACKGROUND_G,
@@ -402,19 +883,19 @@ pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
         return SESSION_RENDER_FAILED
     }
     let geometry: u64 = native.X11.geometry(window)
-    let width: u32 = (geometry >> 32u64).to_u32()
-    let height: u32 = (geometry & 0xFFFF_FFFFu64).to_u32()
+    let full_width: u32 = (geometry >> 32u64).to_u32()
+    let full_height: u32 = (geometry & 0xFFFF_FFFFu64).to_u32()
     let metrics: u64 = native.Renderer.metrics(render)
     let cell_w: u32 = (metrics >> 32u64).to_u32()
     let cell_h: u32 = (metrics & 0xFFFF_FFFFu64).to_u32()
     let ascent: u32 = native.Renderer.ascent(render)
-    let (cols, rows) = grid_for_metrics(width, height, cell_w, cell_h)
+    let (cols, rows) = grid_for_metrics(full_width, full_height, cell_w, cell_h)
     let alpha: u8 = native.X11.alpha(window).to_u8()
     let surface: Surface = Surface {
         window,
         render,
-        width,
-        height,
+        width: full_width,
+        height: full_height,
         cell_w,
         cell_h,
         ascent,
@@ -428,21 +909,27 @@ pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
         let _ = native.X11.close(window)
         return SESSION_CLIPBOARD_FAILED
     }
-    let spawned: pty.Pty = try {
-        pty.Pty.spawn(
-            shell,
-            [],
-            pty.SpawnOptions {
-                size: pty.WinSize.new(rows, cols),
-            },
-        )?
-    } catch {
-        std.sys.IoError { .. } => {
-            let _ = clipboard_close(clipboard)
-            let _ = native.Renderer.close(render)
-            let _ = native.X11.close(window)
-            return SESSION_SPAWN_FAILED
-        },
+    let ws: Workspace = Workspace {
+        tabs: Tabs.new(),
+        panes: Vec.new<Pane>(),
+        window,
+        render,
+        surface,
+        layout: fibonacci_layout(full_width, full_height, 1u64, cell_w, cell_h),
+        clipboard,
+        strip_h: 0u32,
+        program: shell.clone(),
+        renaming: false,
+        rename_buf: std.bytes.Bytes.new(),
     }
-    run_session(move spawned, surface, hold_ms, clipboard, options.paste_text, options.paste_ms)
+    let tiles: u64 = if options.tiles == 0u64 { 1u64 } else { options.tiles }
+    let t: u64 = 0u64
+    while t < tiles {
+        if !add_pane(mut ws) {
+            let _ = destroy(move ws)
+            return SESSION_SPAWN_FAILED
+        }
+        t += 1u64
+    }
+    run_workspace(move ws, hold_ms, options.paste_text, options.paste_ms)
 }

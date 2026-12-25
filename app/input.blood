@@ -170,6 +170,35 @@ pub enum HostAction {
     Copy,
     PastePrimary,
     PasteClipboard,
+    NewTab,
+    CloseTab,
+    RenameTab,
+    FocusPrev,
+    FocusNext,
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
+    MoveTabLeft,
+    MoveTabRight,
+}
+
+/// Convert a tiling shortcut into the host action the session handles.
+pub fn tab_host_action(action: TabAction) -> HostAction {
+    match action {
+        .New => .NewTab,
+        .Close => .CloseTab,
+        .Rename => .RenameTab,
+        .Prev => .FocusPrev,
+        .Next => .FocusNext,
+        .FocusLeft => .FocusLeft,
+        .FocusRight => .FocusRight,
+        .FocusUp => .FocusUp,
+        .FocusDown => .FocusDown,
+        .MoveLeft => .MoveTabLeft,
+        .MoveRight => .MoveTabRight,
+        .None => .Ignore,
+    }
 }
 
 /// Decide whether one queued X11 event belongs to the host or the PTY.
@@ -197,6 +226,10 @@ pub fn host_action(kind: u32, keysym: u32, mods_bits: u32, button: u32,
             }
             if ctrl && shift && (keysym == 0x0076u32 || keysym == 0x0056u32) {
                 return .PasteClipboard
+            }
+            let tab: TabAction = tab_shortcut(kind, keysym, mods_bits)
+            if tab != TabAction.None {
+                return tab_host_action(tab)
             }
             .Send
         },

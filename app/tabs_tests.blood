@@ -1,0 +1,130 @@
+/// Fibonacci card regression: tab order, focus, rename, close, reorder and the
+/// desktop shortcut map stay deterministic without X11 or a PTY.
+namespace bitty
+
+test "tabs add in order and focus the newest shell" {
+    let t: Tabs = Tabs.new()
+    assert Tabs.add(mut t, "fish") == 1u64
+    assert Tabs.add(mut t, "nvim") == 2u64
+    assert Tabs.count(t) == 2u64
+    assert Tabs.focus(t) == 1u64
+    assert Tabs.title(t) == "nvim"
+    assert Tabs.focused_id(t) is .Some(2u64)
+    assert Tabs.show_strip(t)
+}
+
+test "one shell hides the tab strip" {
+    let t: Tabs = Tabs.new()
+    let _ = Tabs.add(mut t, "fish")
+    assert !Tabs.show_strip(t)
+    assert Tabs.count(t) == 1u64
+    assert Tabs.focus(t) == 0u64
+}
+
+test "rename changes the focused i3 title" {
+    let t: Tabs = Tabs.new()
+    let _ = Tabs.add(mut t, "fish")
+    let _ = Tabs.add(mut t, "fish")
+    assert Tabs.rename(mut t, 1u64, "codex") == true
+    assert Tabs.title(t) == "codex"
+    assert Tabs.name_at(t, 0u64) == "fish"
+    assert Tabs.rename(mut t, 7u64, "nope") == false
+}
+
+test "close reflows focus and can empty the model" {
+    let t: Tabs = Tabs.new()
+    let _ = Tabs.add(mut t, "one")
+    let _ = Tabs.add(mut t, "two")
+    let _ = Tabs.add(mut t, "three")
+    assert Tabs.close(mut t, 1u64) == true
+    assert Tabs.count(t) == 2u64
+    assert Tabs.focus(t) == 1u64
+    assert Tabs.title(t) == "three"
+    assert Tabs.name_at(t, 0u64) == "one"
+    assert Tabs.close(mut t, 5u64) == false
+    assert Tabs.close(mut t, 1u64) == true
+    assert Tabs.focus(t) == 0u64
+    assert Tabs.title(t) == "one"
+    assert Tabs.close(mut t, 0u64) == true
+    assert Tabs.count(t) == 0u64
+}
+
+test "previous and next wrap around the shell order" {
+    let t: Tabs = Tabs.new()
+    let _ = Tabs.add(mut t, "one")
+    let _ = Tabs.add(mut t, "two")
+    let _ = Tabs.add(mut t, "three")
+    assert Tabs.focus(t) == 2u64
+    assert Tabs.focus_next(mut t)
+    assert Tabs.focus(t) == 0u64
+    assert Tabs.focus_prev(mut t)
+    assert Tabs.focus(t) == 2u64
+    assert Tabs.focus_prev(mut t)
+    assert Tabs.focus(t) == 1u64
+}
+
+test "ctrl+left and ctrl+right reorder the focused shell" {
+    let t: Tabs = Tabs.new()
+    let _ = Tabs.add(mut t, "one")
+    let _ = Tabs.add(mut t, "two")
+    let _ = Tabs.add(mut t, "three")
+    assert Tabs.move_focus(mut t, -1i64)
+    assert Tabs.focus(t) == 1u64
+    assert Tabs.name_at(t, 1u64) == "three"
+    assert Tabs.name_at(t, 2u64) == "two"
+    assert Tabs.move_focus(mut t, 1i64)
+    assert Tabs.focus(t) == 2u64
+    assert Tabs.name_at(t, 2u64) == "three"
+    assert Tabs.move_focus(mut t, 1i64) == false
+    assert Tabs.focus(t) == 2u64
+}
+
+test "directional focus picks the nearest tile centre" {
+    let t: Tabs = Tabs.new()
+    let _ = Tabs.add(mut t, "one")
+    let _ = Tabs.add(mut t, "two")
+    let _ = Tabs.add(mut t, "three")
+    let l: Layout = fibonacci_layout(1440u32, 900u32, 3u64, 16u32, 32u32)
+    assert Tabs.focus(t) == 2u64
+    assert Tabs.focus_dir(mut t, .FocusRight, l) == false
+    assert Tabs.focus_dir(mut t, .FocusLeft, l)
+    assert Tabs.focus(t) == 0u64
+    assert Tabs.focus_dir(mut t, .FocusRight, l)
+    assert Tabs.focus(t) == 1u64
+    assert Tabs.focus_dir(mut t, .FocusDown, l)
+    assert Tabs.focus(t) == 2u64
+    assert Tabs.focus_dir(mut t, .FocusUp, l)
+    assert Tabs.focus(t) == 1u64
+    let single: Layout = fibonacci_layout(960u32, 600u32, 1u64, 16u32, 32u32)
+    assert Tabs.focus_dir(mut t, .FocusLeft, single) == false
+}
+
+test "desktop shortcuts map to the plan's bindings" {
+    assert tab_shortcut(INPUT_KEY, 0x0077u32, MOD_ALT) is .New
+    assert tab_shortcut(INPUT_KEY, 0x0057u32, MOD_ALT) is .New
+    assert tab_shortcut(INPUT_KEY, 0x0071u32, MOD_ALT) is .Close
+    assert tab_shortcut(INPUT_KEY, 0x0070u32, MOD_ALT) is .Prev
+    assert tab_shortcut(INPUT_KEY, 0x006Eu32, MOD_ALT) is .Next
+    assert tab_shortcut(INPUT_KEY, 0x0068u32, MOD_ALT) is .FocusLeft
+    assert tab_shortcut(INPUT_KEY, 0x006Au32, MOD_ALT) is .FocusDown
+    assert tab_shortcut(INPUT_KEY, 0x006Bu32, MOD_ALT) is .FocusUp
+    assert tab_shortcut(INPUT_KEY, 0x006Cu32, MOD_ALT) is .FocusRight
+    assert tab_shortcut(INPUT_KEY, 0x0061u32, MOD_ALT) is .Rename
+    assert tab_shortcut(INPUT_KEY, 0x0061u32, MOD_ALT | MOD_SHIFT) is .Rename
+    assert tab_shortcut(INPUT_KEY, 0xFF53u32, MOD_ALT) is .FocusRight
+    assert tab_shortcut(INPUT_KEY, 0xFF51u32, MOD_CTRL) is .MoveLeft
+    assert tab_shortcut(INPUT_KEY, 0xFF53u32, MOD_CTRL) is .MoveRight
+    assert tab_shortcut(INPUT_KEY, 0x0072u32, MOD_CTRL | MOD_SHIFT) is .Rename
+    assert tab_shortcut(INPUT_KEY, 0x0072u32, MOD_CTRL) is .None
+    assert tab_shortcut(INPUT_KEY, 0x0078u32, MOD_ALT) is .None
+    assert tab_shortcut(INPUT_KEY, 0x0077u32, 0u32) is .None
+    assert tab_shortcut(INPUT_BUTTON, 0x0077u32, MOD_ALT) is .None
+}
+
+test "program name keeps the last path component" {
+    assert program_name("fish") == "fish"
+    assert program_name("/usr/bin/fish") == "fish"
+    assert program_name("/tmp/x/my-shell") == "my-shell"
+    assert program_name("/tmp/x/") == ""
+    assert program_name("") == ""
+}

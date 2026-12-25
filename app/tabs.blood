@@ -1,0 +1,318 @@
+/// Fibonacci card: the tab/shell model that owns names, focus and ordering.
+///
+/// The model is pure: it maps Bitty's existing host shortcuts onto `TabAction`
+/// values and applies them to an ordered list of shells, using a `Layout` for
+/// directional focus. `session` owns the matching PTY panes and pixel output.
+namespace bitty
+
+/// Host shortcuts that act on the tiling instead of the focused PTY.
+@derive(Copy, Eq)
+pub enum TabAction {
+    None,
+    New,
+    Close,
+    Rename,
+    Prev,
+    Next,
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
+    MoveLeft,
+    MoveRight,
+}
+
+/// Keysyms that need names in this file (the input card owns the PTY mapping).
+priv const TAB_KS_LEFT: u32 = 0xFF51u32
+priv const TAB_KS_RIGHT: u32 = 0xFF53u32
+
+/// One shell slot: a stable id (so a PTY pane can find its tab) plus the
+/// renameable display name shown through i3 and in the tab strip.
+@derive(Eq)
+pub struct Tab {
+    id: u64
+    name: str
+}
+
+/// Ordered shells with the focused index. Ids are never reused, so adding and
+/// closing shells keeps panes and tabs matched by `id`.
+pub struct Tabs {
+    items: Vec<Tab>
+    focus: u64
+    next_id: u64
+}
+
+pub fn Tabs.new() -> Tabs {
+    Tabs {
+        items: Vec.new<Tab>(),
+        focus: 0u64,
+        next_id: 1u64,
+    }
+}
+
+/// Append a shell, focus it and return its id.
+pub fn Tabs.add(mut t: Tabs, name: str) -> u64 {
+    let id: u64 = t.next_id
+    t.next_id += 1u64
+    t.items.push(Tab { id, name: name.clone() })
+    t.focus = t.items.len() - 1u64
+    id
+}
+
+pub fn Tabs.count(t: Tabs) -> u64 {
+    t.items.len()
+}
+
+pub fn Tabs.focus(t: Tabs) -> u64 {
+    t.focus
+}
+
+pub fn Tabs.id_at(t: Tabs, index: u64) -> Option<u64> {
+    if index >= t.items.len() {
+        return .None
+    }
+    .Some(t.items[index].id)
+}
+
+pub fn Tabs.name_at(t: Tabs, index: u64) -> str {
+    if index >= t.items.len() {
+        return ""
+    }
+    t.items[index].name.clone()
+}
+
+/// Stable id of the focused shell (panes are matched by id, not vector order).
+pub fn Tabs.focused_id(t: Tabs) -> Option<u64> {
+    Tabs.id_at(t, t.focus)
+}
+
+/// The focused shell's name, which is what `native.X11.set_title` publishes.
+pub fn Tabs.title(t: Tabs) -> str {
+    Tabs.name_at(t, t.focus)
+}
+
+/// The tab strip is hidden with one shell and shown when tiling.
+pub fn Tabs.show_strip(t: Tabs) -> bool {
+    t.items.len() > 1u64
+}
+
+pub fn Tabs.rename(mut t: Tabs, index: u64, name: str) -> bool {
+    if index >= t.items.len() {
+        return false
+    }
+    t.items[index].name = name.clone()
+    true
+}
+
+/// Close shell `index`; focus falls to the slot that takes its place, or the
+/// last remaining shell. Closing the final shell is allowed (the session then
+/// exits) and returns true with an empty model.
+pub fn Tabs.close(mut t: Tabs, index: u64) -> bool {
+    if index >= t.items.len() {
+        return false
+    }
+    let kept: Vec<Tab> = Vec.new<Tab>()
+    let j: u64 = 0u64
+    while j < t.items.len() {
+        if j != index {
+            kept.push(t.items[j].clone())
+        }
+        j += 1u64
+    }
+    t.items = kept
+    if t.items.len() == 0u64 {
+        t.focus = 0u64
+    } else if index >= t.items.len() {
+        t.focus = t.items.len() - 1u64
+    } else {
+        t.focus = index
+    }
+    true
+}
+
+/// Focus an existing slot (click-to-focus); false for an out-of-range slot.
+pub fn Tabs.focus_index(mut t: Tabs, index: u64) -> bool {
+    if index >= t.items.len() {
+        return false
+    }
+    t.focus = index
+    true
+}
+
+pub fn Tabs.focus_next(mut t: Tabs) -> bool {    if t.items.len() == 0u64 {
+        return false
+    }
+    t.focus = if t.focus + 1u64 >= t.items.len() { 0u64 } else { t.focus + 1u64 }
+    true
+}
+
+pub fn Tabs.focus_prev(mut t: Tabs) -> bool {
+    if t.items.len() == 0u64 {
+        return false
+    }
+    t.focus = if t.focus == 0u64 { t.items.len() - 1u64 } else { t.focus - 1u64 }
+    true
+}
+
+/// Move the focused shell one slot left/right (Ctrl+Left / Ctrl+Right). The
+/// swap keeps ids attached to panes; only the tab order, layout and focus move.
+pub fn Tabs.move_focus(mut t: Tabs, delta: i64) -> bool {
+    if t.items.len() < 2u64 {
+        return false
+    }
+    let target: i64 = t.focus.to_i64() + delta
+    if target < 0i64 || target >= t.items.len().to_i64() {
+        return false
+    }
+    let to: u64 = target.to_u64()
+    let moved: Vec<Tab> = Vec.new<Tab>()
+    let j: u64 = 0u64
+    while j < t.items.len() {
+        if j == t.focus {
+            moved.push(t.items[to].clone())
+        } else if j == to {
+            moved.push(t.items[t.focus].clone())
+        } else {
+            moved.push(t.items[j].clone())
+        }
+        j += 1u64
+    }
+    t.items = moved
+    t.focus = to
+    true
+}
+
+/// Nearest tile centre in the requested direction; distance ties break on the
+/// cross axis and then on index, so focus is deterministic.
+pub fn Tabs.focus_dir(mut t: Tabs, action: TabAction, l: Layout) -> bool {
+    if t.items.len() < 2u64 || l.count() == 0u64 {
+        return false
+    }
+    let cur: Rect = l.rect(t.focus)
+    let cx: i64 = Rect.center_x(cur)
+    let cy: i64 = Rect.center_y(cur)
+    let best: u64 = t.items.len()
+    let best_primary: i64 = 0i64
+    let best_cross: i64 = 0i64
+    let i: u64 = 0u64
+    while i < l.count() {
+        if i != t.focus {
+            let r: Rect = l.rect(i)
+            let dx: i64 = Rect.center_x(r) - cx
+            let dy: i64 = Rect.center_y(r) - cy
+            let ahead: bool = match action {
+                .FocusLeft => dx < 0i64,
+                .FocusRight => dx > 0i64,
+                .FocusUp => dy < 0i64,
+                .FocusDown => dy > 0i64,
+                _ => false,
+            }
+            if ahead {
+                let primary: i64 = match action {
+                    .FocusLeft|.FocusRight => if dx < 0i64 { 0i64 - dx } else { dx },
+                    _ => if dy < 0i64 { 0i64 - dy } else { dy },
+                }
+                let cross: i64 = match action {
+                    .FocusLeft|.FocusRight => if dy < 0i64 { 0i64 - dy } else { dy },
+                    _ => if dx < 0i64 { 0i64 - dx } else { dx },
+                }
+                let better: bool = best == t.items.len()
+                    || cross < best_cross
+                    || (cross == best_cross && primary < best_primary)
+                if better {
+                    best = i
+                    best_primary = primary
+                    best_cross = cross
+                }
+            }
+        }
+        i += 1u64
+    }
+    if best == t.items.len() {
+        return false
+    }
+    t.focus = best
+    true
+}
+
+/// Map one X11 key event to a tiling action. Ctrl+Left/Right reorder; the
+/// remaining bindings are the desktop Alt shortcuts. Rename has two keys
+/// (Alt+A and Ctrl+Shift+R) per the plan's shortcut table.
+pub fn tab_shortcut(kind: u32, keysym: u32, mods_bits: u32) -> TabAction {
+    if kind != INPUT_KEY {
+        return .None
+    }
+    let ctrl: bool = (mods_bits & MOD_CTRL) != 0u32
+    let alt: bool = (mods_bits & MOD_ALT) != 0u32
+    let shift: bool = (mods_bits & MOD_SHIFT) != 0u32
+    if ctrl {
+        if keysym == TAB_KS_LEFT {
+            return .MoveLeft
+        }
+        if keysym == TAB_KS_RIGHT {
+            return .MoveRight
+        }
+        if shift && (keysym == 0x0072u32 || keysym == 0x0052u32) {
+            return .Rename
+        }
+        return .None
+    }
+    if alt {
+        let base: u32 = if keysym >= 0x41u32 && keysym <= 0x5Au32 { keysym + 32u32 } else { keysym }
+        if base == 0x0077u32 {
+            return .New
+        }
+        if base == 0x0071u32 {
+            return .Close
+        }
+        if base == 0x0070u32 {
+            return .Prev
+        }
+        if base == 0x006Eu32 {
+            return .Next
+        }
+        if base == 0x0068u32 {
+            return .FocusLeft
+        }
+        if base == 0x006Au32 {
+            return .FocusDown
+        }
+        if base == 0x006Bu32 {
+            return .FocusUp
+        }
+        if base == 0x006Cu32 {
+            return .FocusRight
+        }
+        if base == 0x0061u32 {
+            return .Rename
+        }
+        if keysym == TAB_KS_RIGHT {
+            return .FocusRight
+        }
+    }
+    .None
+}
+
+/// The last path component, used as a tab's default name for `fish` or a test
+/// shell without a runtime configuration framework.
+pub fn program_name(path: str) -> str {
+    let cut: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    for c in path.chars() {
+        if c == 0x002Fu32 {
+            cut = i + 1u64
+            found = true
+        }
+        i += 1u64
+    }
+    if found {
+        if cut >= path.len {
+            return ""
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str(path[cut..path.len])
+        return out.to_str() ?? ""
+    }
+    path.clone()
+}

@@ -15,6 +15,7 @@ pub extern service X11 {
     fn window(handle: u64) -> u64 = "bitty_x11_window"
     fn mapped(handle: u64) -> i32 = "bitty_x11_mapped"
     fn set_alpha(handle: u64, alpha: u8) -> i32 = "bitty_x11_set_alpha"
+    fn set_title(handle: u64, utf8: [u8]) -> i32 = "bitty_x11_set_title"
     fn input_pending(handle: u64) -> u32 = "bitty_x11_input_pending"
     fn input_next(handle: u64) -> i32 = "bitty_x11_input_next"
     fn input_mods(handle: u64) -> u32 = "bitty_x11_input_mods"

@@ -226,7 +226,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] input
 - [x] appearance
 - [x] history
-- [ ] fibonacci
+- [x] fibonacci
 - [ ] tmux
 - [ ] graphics
 - [ ] banger
@@ -483,9 +483,54 @@ Accepted risks:
 - Keyboard copy clears the selection after a successful copy, and selecting always overwrites PRIMARY; there is no separate CLIPBOARD-only selection mode.
 - Automated checks read Xvfb pre-composite pixels and a 96 dpi display; real-desktop transparency, picom blending and multi-monitor scrollbar placement remain manual owner checks.
 
+
+### Fibonacci card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19, Fish-free deterministic shells and a private `xvfb-run -a` display. The owner's desktop was never targeted; every input injection was an `XSendEvent` to Bitty's own window.
+
+- RED (unit): `env -u DISPLAY blood test` exited 2 in a scratch copy of the previous commit (`/tmp/opencode/bitty-head`) after copying only the new test files, with `rejected unbound_name: golden_primary`, `Layout is not bound` and `program_name`.
+- RED (acceptance): `xvfb-run -a --server-args="-screen 0 1600x1000x24" env BITTY_BENCH_PRIVATE_X=1 python3 tests/fibonacci_check.py --binary /tmp/opencode/bitty-head/target/bitty --plain` exited 3 with `[fail] window is 960x600, want 1440x900` against the pre-card binary.
+- Checks: `env -u DISPLAY blood test` exited 0 with `picked=66 passed=66 failed=0 refused=0`; `blood check` exited 0 (`ok: check`); `blood lint` exited 0 with `0 lint findings`; `scripts/vendor --check` exited 0.
+- Build and smoke: `env -u DISPLAY scripts/build --check --json` exited 0 with `"ok":true`, silent 0-byte stdout/stderr and exit 0.
+- Acceptance: `xvfb-run -a --server-args="-screen 0 1600x1000x24" env BITTY_BENCH_PRIVATE_X=1 python3 tests/fibonacci_check.py --plain` exited 0.
+  * Three deterministic shells spawned on distinct PTY children; the one-row tab strip appeared and its focused slot passed the >= 4000 white-pixel check.
+  * Golden layout at 1440x900 under the 32 px strip: `(0,32,890,868)`, `(890,32,550,536)`, `(890,568,550,332)`, cross-checked by an independent Python reimplementation and by red/green/blue truecolor bands painted by each shell.
+  * Focus: newest shell first; `Alt+P` moved the white frame to the middle tile, `Alt+N` back, `Alt+H` to the left tile, `Alt+Right` to the middle tile; unfocused tiles painted no frame.
+  * Reorder: `Ctrl+Left` swapped the focused shell and the middle tile's band with the left one; focus stayed on the moved shell.
+  * Rename: `Alt+A` opened the bottom-row prompt (300+ white text pixels), typed `work` and Enter published `work` through both `WM_NAME` and `_NET_WM_NAME`.
+  * Close: `Alt+Q` reaped one shell (3 -> 2 PTY children), removed its band and reflowed to `(0,32,890,868)` + `(890,32,550,868)`.
+  * Add: `Alt+W` spawned shell 4 into the next Fibonacci slot with the yellow band and the focus frame on the bottom-right tile.
+  * Resize: a 1200x900 window reflowed to `(0,32,742,868)`, `(742,32,458,536)`, `(742,568,458,332)` with bands and frame in the new rectangles.
+  * Exit: `WM_DELETE` exited 0 and no PTY child remained.
+- Non-vacuity, scratch builds under `/tmp/opencode` rebuilt from the final tree:
+  * `GOLDEN_NUM = 500` produced `[fail] more than one focus frame is painted`, exit 3.
+  * forcing `FocusFrame.Off` produced `[fail] initial focus: focus frame has 64 white pixels, want >= 800`, exit 3.
+- Guards: `DISPLAY=:1 python3 tests/fibonacci_check.py`, bare `xvfb-run -a` without `BITTY_BENCH_PRIVATE_X=1`, and a missing binary exited 4, 4 and 2.
+- Regressions: `tests/window_check.py`, `tests/render_check.py`, `tests/session_check.py`, `tests/input_check.py`, `tests/history_check.py` and `tests/appearance_check.py` each exited 0; `scripts/bench --xvfb --self-check` exited 0 with `13 passed`.
+
+Implementation notes and deviations:
+
+- `app/layout.blood` owns pure integer geometry: `Rect`, `golden_primary` (618/1000 rounded nearest), `Layout`, `fibonacci_layout`, `Layout.inset` and `Layout.hit`. Tiles alternate vertical/horizontal splits and always cover the window. When at least two shells remain and the next rectangle would fall below 24 columns or 8 rows, the remaining shells stack on that remainder (`stacked_from`).
+- `app/tabs.blood` owns ordered `Tab` ids/names, rename/close/reorder, wrap-around and directional focus (nearest tile centre, cross-axis first, then primary distance, then index), the plan's shortcut map (`Alt+W/P/N/H/J/K/L/A/Q`, `Alt+Right`, `Ctrl+Left/Right`, `Ctrl+Shift+R`) and `program_name`.
+- `app/render.blood` gained tile origins (`View.create_tile`, `View.place`), a `FocusFrame` enum (single-pane views stay `Off` so earlier acceptance pixels are unchanged), and `paint_tab_strip`. A tiled view takes the floor grid of its own rectangle (at least one cell) instead of the full-window 24x8 clamp. The strip is one measured cell-height row, hidden with one shell, names truncated at a UTF-8 boundary.
+- `app/session.blood` is a `Workspace` of `Pane {id, pty, view, hist}` with tabs keyed by stable id: per-pane PTY drain, click-to-focus, a modal bottom-row rename prompt, per-pane scrollback/selection/clipboard, stacked panes drained but only the focused one painted, and `destroy` reaping every child via `Vec.drain_with`.
+- Declared integration edits beyond the card's four owned paths: `app/input.blood` (tab `HostAction` variants and `tab_host_action`), `app/session.blood`, `native/x11.c`, `native/x11.h`, `native/x11.blood` (`bitty_x11_set_title` writes `WM_NAME` and `_NET_WM_NAME`), plus `tests/fibonacci_check.py` and `tests/fibonacci_shell.py`.
+- `app/main.blood` wires `BITTY_TILES`, `BITTY_WINDOW_WIDTH`, `BITTY_WINDOW_HEIGHT`; `BITTY_PANE` overlays the tab id into each spawned shell for deterministic test output.
+
+Accepted risks:
+
+- At the 960x600 default with 16x32 cells, two or more tiles fall below 24 columns and stack; the acceptance run uses 1440x900. The 24x8 minimum is checked only when two or more shells remain, so the final remaining tile can still be narrower than 24 columns; it then keeps its own floor grid. Stacked shells share one rectangle, only the focused one is visible, and click-to-focus picks the first stacked slot rather than cycling.
+- The tab strip has no overflow, scrolling or close buttons; long names truncate, and hidden slots are not verifiable beyond the focused slot.
+- Rename is modal and byte-based: Backspace removes one byte, so a multibyte name can corrupt, and Enter on an empty buffer only cancels. The buffer starts empty (typing replaces the title), unlike Kitty's prefilled rename prompt.
+- Host Alt+letter shortcuts are always intercepted; forwarding to tmux when it owns the foreground belongs to the `tmux` card. `Ctrl+Space`/`Ctrl+A`/`Alt+Enter` still reach the PTY.
+- The i3 title is the tab name (shell basename initially); OSC titles set by programs are not reflected, and focus changes publish only the tab name.
+- Closing the last shell exits the process with no confirmation. Closing a PTY returns `Unknown` on a force-close timeout and is reported as a session I/O failure.
+- Directional focus is centre-alignment based, not rectangle-edge based, so a very uneven tiling can prefer a diagonally adjacent tile over an edge-adjacent narrow one.
+- Automated checks still read Xvfb pre-composite pixels at 96 dpi; real i3 focus, picom blending, multi-monitor placement and wallpaper-through-transparency remain manual owner checks.
+
 ### Review notes
 
-Next, implement the `fibonacci` card: deterministic golden-ratio tiling, focus, rename, reorder and close, keeping the history card's scrollback, selection, clipboard, scrollbar and the measured host actions intact. Session integration replaced the shell card's approximate 8x16 PTY grid with `grid_for_metrics`; real keyboard, mouse, focus and bracketed paste now render through `bitty.View`.
+Next, implement the `tmux` card: forward the existing tmux bindings when tmux owns the foreground and translate `Ctrl+Shift+R` / `Alt+Right` to its alternatives while preserving `Ctrl+Space`, `Ctrl+A`, `Alt+Enter`, modified-wheel scrolling and the custom `Ctrl+Shift+C` sequence `ESC[99~`. The Fibonacci host shortcuts now intercept `Alt+W/P/N/H/J/K/L/A/Q`, `Ctrl+Left/Right` and `Ctrl+Shift+R` before the PTY, so tmux tests must prove which owner wins. Keep the history card's per-pane scrollback, selection, clipboard and scrollbar intact and re-check orphan cleanup when panes close or the window exits.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 
