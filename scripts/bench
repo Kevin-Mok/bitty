@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Startup benchmark entry point for Bitty.
+#
+# Structural safety contract:
+#   - automated measurement runs only on a private Xvfb display;
+#   - every automated invocation refuses (exit 4) on a non-private DISPLAY
+#     before launching a terminal or probe;
+#   - `--xvfb` is the only path that sets BITTY_BENCH_PRIVATE_X=1, and it does
+#     so through `xvfb-run -a`;
+#   - input injection happens only inside bench/probe on a verified Xvfb;
+#   - real-desktop measurement is a separate manual mode, never automated.
+#
+# Usage:
+#   scripts/bench --xvfb --self-check      # run the benchmark test suite
+#   scripts/bench --xvfb --smoke           # one sample per terminal
+#   scripts/bench --xvfb --samples 5       # measured run
+#   scripts/bench --help
+#
+# Exit codes: 0 success, 2 usage, 3 measurement failure, 4 private-display
+# refusal, 5 blank-window rejection.
+set -uo pipefail
+
+prog=scripts/bench
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+startup="$root/bench/startup.py"
+marker=BITTY_BENCH_PRIVATE_X
+
+refuse() {
+    printf 'refusing: %s\n' "$*" >&2
+    printf 'refusing: automated Bitty bench runs only under a private Xvfb\n' >&2
+    printf 'refusing: run: scripts/bench --xvfb ...\n' >&2
+    exit 4
+}
+
+usage() {
+    cat <<'USAGE'
+usage: scripts/bench [--xvfb] [--self-check | --smoke | --compile | --help] [args]
+
+Measure Kitty and st shell-prompt latency on a private Xvfb display.
+
+  --xvfb          relaunch everything under `xvfb-run -a` with the private
+                  display marker; the only automated entry point
+  --self-check    run bench/test_startup.py (unit + smoke checks)
+  --smoke         one measured sample per terminal (kitty,st)
+  --compile       build bench/probe (target/bench/probe) only
+  --samples N     measured samples per terminal (default 5)
+  --terminals T   comma list, default kitty,st
+  --json PATH     raw results JSON output path
+  --plain         ASCII-only output
+  --keep-logs     keep failed sample HOME dirs and terminal logs
+  --real-desktop  refused: manual owner-approved mode only, never automated
+  -h, --help      show this help
+
+Automated measurement and input injection run ONLY on an Xvfb display owned by
+a local Xvfb process. Bare `scripts/bench` on the shared desktop refuses with
+exit 4. Exit codes: 0 ok, 2 usage, 3 measurement failure, 4 refusal,
+5 blank-window rejection.
+USAGE
+}
+
+# Split out --xvfb wherever it appears.
+want_xvfb=0
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --xvfb) want_xvfb=1 ;;
+        *) args+=("$arg") ;;
+    esac
+done
+
+# Help is always available and never performs work.
+for arg in "${args[@]}"; do
+    case "$arg" in
+        -h | --help) usage; exit 0 ;;
+        --real-desktop)
+            printf '%s\n' "refusing: automated benchmark tooling never measures the shared desktop." >&2
+            printf '%s\n' "Real-desktop measurement is a separate manual, owner-approved mode." >&2
+            exit 4
+            ;;
+    esac
+done
+
+if [ "$want_xvfb" -eq 0 ]; then
+    python3 "$startup" --check-private >/dev/null 2>&1
+    if [ $? -ne 0 ]; then
+        python3 "$startup" --check-private >&2 || true
+        refuse "current DISPLAY is not a private Xvfb"
+    fi
+elif ! python3 "$startup" --check-private >/dev/null 2>&1; then
+    # The only place the private-display marker is set: the xvfb-run launch.
+    exec xvfb-run -a --server-args="-screen 0 1280x800x24" \
+        env "$marker=1" "$0" "${args[@]}"
+fi
+
+# From here on, the private guard has passed.
+if [ "${#args[@]}" -eq 0 ]; then
+    exec python3 "$startup" measure --plain
+fi
+
+first=${args[0]}
+case "$first" in
+    --self-check)
+        cd -- "$root" || exit 3
+        exec python3 -m pytest -q bench/test_startup.py "${args[@]:1}"
+        ;;
+    --compile)
+        exec python3 -c 'import importlib.util,sys; sys.path.insert(0,"'"$root"'"); spec=importlib.util.spec_from_file_location("bitty_bench_startup", "'"$startup"'"); mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); print(mod.build_probe(force=True))'
+        ;;
+    --smoke)
+        exec python3 "$startup" --smoke "${args[@]:1}"
+        ;;
+    *)
+        exec python3 "$startup" measure "${args[@]}"
+        ;;
+esac

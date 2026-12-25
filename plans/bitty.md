@@ -153,8 +153,13 @@ The orchestrator owns this loop. The worker implements one measured experiment p
 - Compare Kitty 0.49.2, st and Bitty.
 - Use identical Fish configuration, starting directory, geometry, font baseline and compositor conditions.
 - Launch fresh processes in randomized order.
-- Detect a visible prompt through an external X11 observer and confirm shell responsiveness.
-- Measure process startup, window mapping, first usable prompt, typing latency, RSS, idle CPU and binary size.
+- Detect a visible prompt through an external X11 observer on a private Xvfb
+  display, requiring a Fish prompt nonce and a file created by typed input.
+- Automated checks and every input injection run only under `xvfb-run -a`;
+  tooling refuses a non-private display. Real-desktop measurement is a
+  separate manual, owner-approved mode and is never automated.
+- Measure process startup, window mapping, first usable prompt, typing
+  latency, RSS, idle CPU and binary size.
 - Keep raw results locally. Publish sanitized summaries and reproducible methodology.
 
 ### Optimization order
@@ -214,7 +219,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 ### Card checklist
 
 - [x] bootstrap
-- [ ] benchmark
+- [x] benchmark
 - [ ] window
 - [ ] shell
 - [ ] renderer
@@ -241,9 +246,48 @@ Verified 2026-12-25 with `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` and
 - Compiler: `scripts/build` resolves `BLOOD_CC` from the environment, then `clang` on `PATH`, then the newest `/usr/lib/llvm-*/bin/clang`, and fails with an actionable error when none exists.
 - Generated `.blood/` and `target/` stay untracked; `.gitignore` belongs to the `profiles` card, so this commit stages named files only.
 
+### Benchmark card evidence
+
+Verified 2026-12-25 on Linux x86-64. All automated measurements and input injection ran only under `xvfb-run -a` (private Xvfb, `1280x800x24`); the shared desktop `DISPLAY=:1` was never used.
+
+Safety is structural, not a convention:
+
+- `scripts/bench --xvfb` is the only automated entry point; it re-execs through `xvfb-run -a env BITTY_BENCH_PRIVATE_X=1`, and that marker is set nowhere else.
+- `scripts/bench`, `bench/startup.py --check-private` and `bench/probe` refuse with exit 4 on a non-private display. They first require a local `Xvfb` process to own `/tmp/.X11-unix/X<n>`, then either the marker or an Xvfb vendor string, before any window search or input.
+- Input is `XSendEvent` to one window matched by exact `_NET_WM_PID` plus exact title. No `XTest`, no focus, warp or pointer calls exist in the probe.
+- Each sample gets a private `HOME`, `XDG_*`, `TMPDIR` and `BITTY_BENCH_TMUX_SERVER=bitty-bench-*`; `TMUX` is unset. Terminal and probe PIDs are killed by exact PID on success, error, `SIGTERM`/`SIGINT`/`SIGHUP` and `atexit`, and only after re-checking the command line.
+- Automated tooling refuses the real desktop: `--real-desktop` exits 4. Real-desktop measurement remains a separate manual, owner-approved mode and is not implemented or exercised here.
+- Prompt proof rejects false positives: a frame needs >= 500 non-background pixels, >= 3 content rows and >= 8 distinct colours on two consecutive samples, and the Fish `fish_prompt` must have written a per-run nonce file. Responsiveness additionally requires a `touch typed-proof` file created by window-directed typing.
+
+Checks and observed results:
+
+- `scripts/bench --xvfb --self-check` -> exit 0, `13 passed`.
+- Bare `xvfb-run -a env -u BITTY_BENCH_PRIVATE_X python3 -m pytest -q bench/test_startup.py` -> exit 4 before any test ran, `refusing: DISPLAY=:99 vendor is not Xvfb ...`.
+- Unit red run before implementation: missing `scripts/bench` and `bench/startup.py` produced 1 failure and 9 errors, exit 1.
+- Guard refusal: bare `scripts/bench --smoke`, `bench/startup.py --check-private` without the marker, and `bench/probe` without the marker each exit 4 with `refusing:` and never reach a terminal or window search (covered by tests).
+- False-positive probes, private Xvfb, actual terminals:
+  * Kitty running `sleep 600` with a nonce file present (blank plus cursor) -> exit 5, `blank:true`, `content_pixels:0`, `distinct_colors:1`.
+  * st running `sleep 600` with a nonce file present (block cursor only) -> exit 5, `content_pixels:38`, `content_rows:14`, `distinct_colors:2`; cursor rows alone do not count.
+  * st running `bash -lc 'head -40 /usr/share/common-licenses/GPL-3; sleep 600'` (real text, no Fish) -> exit 8, `reason:"no-fish-prompt-nonce"`, `content_pixels:48472`, `content_rows:301`, `distinct_colors:555`.
+  * Synthetic text with no nonce -> exit 8; same text with the nonce -> exit 0.
+- Measurement: `scripts/bench --xvfb --samples 5 --json .harness/bitty/bench/bench-20261225-final.json --plain` -> exit 0, 5/5 valid per terminal, 0 rejected.
+  * Kitty prompt median 740.60 ms, p95 1039.87 ms, map median 228.4 ms.
+  * st prompt median 97.58 ms, p95 264.53 ms, map median 33.2 ms.
+- Cleanup: `SIGTERM` mid-run exited 143, the signal handler killed the active terminal by exact PID, and no `bitty-bench` Kitty or probe process remained. The owner's `bittykitty` window stayed alive and untouched after every run.
+
+Accepted risks:
+
+- Five samples are evidence only; the release gate still requires 100 randomized samples per terminal in two independent runs. The 5-sample p95 equals the slowest observed sample.
+- Prompt timing has about 5 ms polling plus two-frame confirmation granularity, so reported prompt latency is conservative by one to two poll intervals.
+- Pixel thresholds were calibrated against Kitty 0.49.2 and st 0.9 with DejaVu Sans Mono and no window manager; revalidate them after the `appearance` and `window` cards.
+- Kitty runs with `LIBGL_ALWAYS_SOFTWARE=1` on Xvfb; GPU/compositor startup paths are not measured.
+- Real-desktop latency, transparency, i3 and picom behavior remain unmeasured by design. Measurement on the owner's live desktop stays manual.
+- The probe depends on Linux `/proc` and `/tmp/.X11-unix`, and on terminals exposing `_NET_WM_PID`.
+- Fish prompt/title functions are overridden for the private test HOME; real Fish configuration latency is not measured yet.
+
 ### Review notes
 
-Next, implement the `benchmark` card: measure Kitty and st prompt latency and reject blank-window false positives before any optimization claim.
+Next, implement the `window` card: open, resize and close an ARGB window with visible wallpaper. Keep automated checks in a private Xvfb; real-desktop transparency verification stays manual until the owner approves it.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 
