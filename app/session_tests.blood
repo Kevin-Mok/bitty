@@ -1,0 +1,31 @@
+/// Shell card regression: session policy stays deterministic without PTY or X11.
+namespace bitty
+
+test "default session spec runs interactive fish" {
+    let spec = default_session_spec()
+    assert spec.program == "fish"
+}
+
+test "grid_for derives cells from pixels and clamps tiny windows" {
+    let grid: (u16, u16) = grid_for(960u32, 600u32)
+    assert grid.0 == 120u16
+    assert grid.1 == 37u16
+
+    let tiny: (u16, u16) = grid_for(100u32, 40u32)
+    assert tiny.0 == 24u16
+    assert tiny.1 == 8u16
+}
+
+test "grid_for rejects a zero window" {
+    let empty: (u16, u16) = grid_for(0u32, 0u32)
+    assert empty.0 == 24u16
+    assert empty.1 == 8u16
+}
+
+test "session status codes name every failure stage" {
+    assert SESSION_OK == 0u8
+    assert SESSION_SPAWN_FAILED == 1u8
+    assert SESSION_WINDOW_FAILED == 2u8
+    assert SESSION_IO_FAILED == 3u8
+    assert SESSION_CLOSE_FAILED == 4u8
+}

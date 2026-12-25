@@ -1,19 +1,33 @@
 /// Bitty's entry point. The bootstrap default stays a silent, immediate exit 0;
-/// `BITTY_WINDOW_DEMO_MS=<ms>` runs the card's window verification mode instead.
+/// `BITTY_WINDOW_DEMO_MS=<ms>` runs the window card's verification mode, and
+/// `BITTY_SESSION_DEMO_MS=<ms>` runs the shell card's PTY session demo
+/// (`BITTY_SHELL` may pick another interactive program).
 namespace bitty
 
 /// Release version: the one place the number lives.
 pub const VERSION: str = "0.1.0"
 
+priv fn demo_ms(name: str) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(text) => std.num.parse_u64(text) ?? 0u64,
+        .None => 0u64,
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env } {
-    provide { native.X11 } {
-        let demo_ms: u64 = match std.sys.Env.var("BITTY_WINDOW_DEMO_MS") {
-            .Some(text) => std.num.parse_u64(text) ?? 0u64,
-            .None => 0u64,
+    provide { native.X11, pty.PtySys, std.os.Libc } {
+        let window_demo_ms: u64 = demo_ms("BITTY_WINDOW_DEMO_MS")
+        if window_demo_ms != 0u64 {
+            return window_demo(window_demo_ms)
         }
-        if demo_ms == 0u64 {
+        let session_demo_ms: u64 = demo_ms("BITTY_SESSION_DEMO_MS")
+        if session_demo_ms == 0u64 {
             return 0u8
         }
-        window_demo(demo_ms)
+        let shell: str = match std.sys.Env.var("BITTY_SHELL") {
+            .Some(text) => text,
+            .None => "",
+        }
+        session_demo(session_demo_ms, shell)
     }
 }

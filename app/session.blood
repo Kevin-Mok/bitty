@@ -1,0 +1,177 @@
+/// Shell card: an interactive Fish PTY session hosted in the window card's
+/// handle. The demo (wired from `main` through `BITTY_SESSION_DEMO_MS`) opens
+/// the window, spawns the shell, forwards demo stdin to the PTY, drains shell
+/// output and reaps the child on every exit path. Rendering the cells belongs
+/// to the renderer card.
+namespace bitty
+
+pub const SESSION_OK: u8 = 0u8
+pub const SESSION_SPAWN_FAILED: u8 = 1u8
+pub const SESSION_WINDOW_FAILED: u8 = 2u8
+pub const SESSION_IO_FAILED: u8 = 3u8
+pub const SESSION_CLOSE_FAILED: u8 = 4u8
+
+/// The shell a session starts. Tests pin the default; the demo may override it
+/// through `BITTY_SHELL` for non-vacuity checks.
+pub struct SessionSpec {
+    program: str = "fish",
+}
+
+pub fn default_session_spec() -> SessionSpec {
+    SessionSpec {}
+}
+
+/// Approximate cell grid for the PTY: 8x16 pixel cells, clamped to the plan's
+/// minimum usable tile. The renderer card replaces this with real font metrics.
+pub fn grid_for(width: u32, height: u32) -> (u16, u16) {
+    let cols: u32 = width / 8u32
+    let rows: u32 = height / 16u32
+    (
+        if cols < 24u32 { 24u32 } else { cols }.to_u16(),
+        if rows < 8u32 { 8u32 } else { rows }.to_u16(),
+    )
+}
+
+@derive(Copy)
+priv enum ReadOutcome {
+    Bytes(u64),
+    TimedOut,
+    Eof,
+    Failed,
+}
+
+priv fn read_session(mut p: pty.Pty, mut rx: std.bytes.Bytes) -> ReadOutcome needs { pty.PtySys, std.os.Libc } {
+    try {
+        let n: u64 = p.read_within(mut rx, std.time.millis(0i64))?
+        if n == 0u64 { .Eof } else { .Bytes(n) }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut { .TimedOut } else { .Failed },
+    }
+}
+
+/// Forwards any demo stdin bytes to the PTY. The session check pipes a typed
+/// command in and requires the shell to create a file, so this path is real
+/// input, not a synthetic self-test. A closed stdin is not an error.
+priv fn feed_stdin(mut p: pty.Pty) -> bool needs { pty.PtySys, std.os.Libc } {
+    let fds: std.os.PollBatch = std.os.poll_batch(0i32, std.os.POLLIN)
+    let ready: i32 = try {
+        std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), 0i32)?
+    } catch {
+        std.os.Errno { .. } => -1i32,
+    }
+    if ready <= 0i32 {
+        return true
+    }
+    if (fds.items[0].revents & std.os.POLLIN) == 0i16 {
+        return true
+    }
+    let chunk: [u8; 256] = [0; 256]
+    let n: i64 = try {
+        std.os.Libc.read(0i32, mut chunk)?
+    } catch {
+        std.os.Errno { .. } => 0i64,
+    }
+    if n <= 0i64 {
+        return true
+    }
+    try {
+        p.write_all(chunk[0..n.to_u64()])?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Runs the spawned shell until the hold expires, the window is closed, or the
+/// shell exits. Always closes the PTY and reaps the child, then closes the
+/// window. Never returns with a live child.
+priv fn run_session(move p: pty.Pty, handle: u64, hold_ms: u64) -> u8
+    needs { native.X11, pty.PtySys, std.os.Libc } {
+    let deadline: u64 = std.perf.now_ns() + hold_ms * 1_000_000u64
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let outcome: u8 = SESSION_OK
+    let running: bool = true
+    while running && std.perf.now_ns() < deadline {
+        let held: i32 = native.X11.hold(handle, 10u32)
+        if held == 3i32 {
+            break
+        }
+        if held != 0i32 {
+            outcome = SESSION_IO_FAILED
+            break
+        }
+        let reads: u64 = 0u64
+        while reads < 16u64 {
+            rx.clear()
+            match read_session(mut p, mut rx) {
+                .Bytes(_) => reads += 1u64,
+                .TimedOut => break,
+                .Eof => {
+                    running = false
+                    break
+                },
+                .Failed => {
+                    outcome = SESSION_IO_FAILED
+                    running = false
+                    break
+                },
+            }
+        }
+        if running && !feed_stdin(mut p) {
+            outcome = SESSION_IO_FAILED
+            break
+        }
+    }
+    let status: pty.ExitStatus = pty.Pty.close(move p)
+    let closed: i32 = native.X11.close(handle)
+    if closed != 0i32 {
+        return SESSION_CLOSE_FAILED
+    }
+    if outcome != SESSION_OK {
+        return outcome
+    }
+    if status is .Unknown {
+        return SESSION_CLOSE_FAILED
+    }
+    SESSION_OK
+}
+
+/// Demo entry: open the window, spawn the requested shell behind a PTY sized to
+/// the window, and run until `hold_ms` expires or the shell exits.
+pub fn session_demo(hold_ms: u64, program: str) -> u8
+    needs { native.X11, pty.PtySys, std.os.Libc } {
+    let spec = default_session_spec()
+    let shell: str = if program.len == 0u64 { spec.program } else { program }
+    let window_spec = default_spec()
+    let handle: u64 = native.X11.create(
+        window_spec.width,
+        window_spec.height,
+        alpha_byte(window_spec.alpha_percent),
+    )
+    if handle == 0u64 {
+        return SESSION_WINDOW_FAILED
+    }
+    if native.X11.wait_mapped(handle, 2000u32) != 0i32 {
+        let _ = native.X11.close(handle)
+        return SESSION_WINDOW_FAILED
+    }
+    let geometry: u64 = native.X11.geometry(handle)
+    let width: u32 = (geometry >> 32u64).to_u32()
+    let height: u32 = (geometry & 0xFFFF_FFFFu64).to_u32()
+    let (cols, rows) = grid_for(width, height)
+    let spawned: pty.Pty = try {
+        pty.Pty.spawn(
+            shell,
+            [],
+            pty.SpawnOptions {
+                size: pty.WinSize.new(rows, cols),
+            },
+        )?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = native.X11.close(handle)
+            return SESSION_SPAWN_FAILED
+        },
+    }
+    run_session(move spawned, handle, hold_ms)
+}

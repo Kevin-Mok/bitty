@@ -6,7 +6,9 @@ Package {
     entry: "bitty.main"
     deps: [
         Dep { name: "native", allow_ffi: true }
+        Dep { name: "pty", allow_ffi: true }
     ]
+    ffi: Ffi {}
     batches: [
         Batch { name: "bitty", include: ["app/*.blood"], exclude: ["app/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["app/*_tests.blood"] }

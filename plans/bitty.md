@@ -221,7 +221,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] bootstrap
 - [x] benchmark
 - [x] window
-- [ ] shell
+- [x] shell
 - [ ] renderer
 - [ ] input
 - [ ] appearance
@@ -308,9 +308,36 @@ Accepted risks:
 - The window has no window-manager hints, focus handling or keyboard routing yet; those belong to `input` and `appearance`.
 - `bitty_x11_hold` uses a blocking `select` event pump; no timer or PTY integration exists until `shell`.
 
+### Shell card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19 and Fish 3.7.0. Every X11 run used a private `xvfb-run -a` display; the owner's desktop was never targeted.
+
+- RED: `env -u DISPLAY blood test` exited 2 before `app/session.blood` existed, `refused=1` with `unbound_name: default_session_spec` and `unbound_name: grid_for`.
+- Tests: `env -u DISPLAY blood test` exited 0, `picked=9 executed=9 passed=9 failed=0 refused=0`; `blood check` exited 0; `blood lint` exited 0 with `0 lint findings`; `scripts/vendor --check` exited 0 with `[ok] vendored Blood 0d07ddc pkg/pty sources verified`.
+- Build and smoke: `env -u DISPLAY scripts/build --check --json` exited 0 with `"ok":true`, silent 0-byte stdout/stderr and exit 0, in 0 s with a warm store.
+- Session acceptance: `xvfb-run -a env BITTY_BENCH_PRIVATE_X=1 python3 tests/session_check.py --plain --json` exited 0 with `"ok":true`. Observed an interactive Fish child of Bitty on PTY slave `/dev/pts/55`, a `typed-proof` file created by bytes piped into Bitty's stdin and run by Fish, Bitty exit 0, the child reaped and the window unmapped. The same run proves hold-expiry teardown reaps the child, `/bin/true` never opens a window, and `BITTY_SHELL=/bin/true` never yields an interactive child.
+- Regression: `xvfb-run -a env BITTY_BENCH_PRIVATE_X=1 python3 tests/window_check.py --plain` exited 0 (`[ok] transparent ARGB window opened, resized and closed`); `scripts/bench --xvfb --self-check` exited 0, `13 passed`.
+- Input non-vacuity: a scratch build in `/tmp/opencode/bitty-session-mut` with stdin forwarding disabled (`if running && false`) failed with exit 3, `[fail] typed input never ran in the shell (no proof file)`.
+- Display guard: bare `xvfb-run -a` without `BITTY_BENCH_PRIVATE_X=1` exited 4 (`vendor is not Xvfb ... and BITTY_BENCH_PRIVATE_X=1 is not set`); `env -u DISPLAY` exited 4 (`DISPLAY is unset`).
+
+Implementation notes and deviations:
+
+- Blood's `pkg/pty` is vendored under `vendor/pty` (`pty.c`, `pty.blood`, `win_conpty.blood`, MIT `LICENSE`) and pinned to Blood commit `0d07ddcf89721ce27cff19f8a346029fc0f28937`; `scripts/vendor --sync` copies from the reference checkout and both modes verify SHA-256 digests. Only the vendored `package.blood` adapts upstream batch globs to the workspace root.
+- `app/session.blood` owns the demo loop: `native.X11.hold` pumps events in 10 ms slices, the PTY is drained with zero-timeout reads, demo stdin is polled and forwarded with `Pty.write_all`, and `Pty.close` reaps the child before the window closes. `BITTY_SESSION_DEMO_MS` wires it from `main`; `BITTY_SHELL` overrides the program for negative checks.
+- The PTY grid is approximated as 8x16 px cells (`120x37` at 960x600) and clamped to 24 columns/8 rows until the renderer card measures real glyph metrics.
+- `workspace.blood`, `app/package.blood` and `vendor/pty` are additional files required by the dependency; they are recorded here rather than silently widening the card.
+
+Accepted risks:
+
+- Input reaches the PTY through Bitty's stdin in the automated check, not through X11 key events; keyboard/mouse routing stays in the `input` card.
+- Shell output is drained but not rendered; the prompt is not visible until the `renderer` card. The acceptance harness proves PTY input/output and reaping, not glyph correctness.
+- The vendored PTY backend must be resynced if Bitty moves off Blood 0.0.22; `scripts/vendor --check` fails closed on drift.
+- Normal demo exit paths reap the child; an external `SIGKILL` of Bitty was not exercised. Linux closes the PTY master on process death, which should hang up the shell, but this is not automated evidence.
+- The harness relies on `/proc` (children, `fd/0`, `stat`) and Linux PTY slave paths.
+
 ### Review notes
 
-Next, implement the `shell` card: an interactive Fish PTY session that starts, accepts input and exits without orphan processes. Reuse the `window` card's handle and event pump; keep all automated checks on a private Xvfb.
+Next, implement the `renderer` card: draw VT cells, colors, cursor, Unicode and dirty rows through Xft. Replace the shell card's approximate 8x16 PTY grid with measured glyph metrics, and feed the drained PTY bytes into the Blood VT emulator.
 
 The desktop check must verify wallpaper through the background and opaque text on each monitor. Exercise shortcuts inside and outside tmux, then check for orphaned processes on exit. Reject timing runs that detect a blank window or an unresponsive prompt. Leave benchmark and release boxes open until measured.
 
