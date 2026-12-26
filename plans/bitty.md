@@ -231,7 +231,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] tmux (re-verified after the concurrency incident; see the re-verification note below)
 - [x] graphics
 - [ ] banger
-- [ ] integration
+- [x] integration
 - [ ] profiles
 - [ ] optimize
 - [ ] delivery
@@ -628,9 +628,40 @@ Accepted risks:
 - External file transfers accept any readable regular file path the application asks for, capped at 32 MiB; shared-memory and non-zero-offset transfers are refused. Symbolic links are followed (the loader is `read_regular_bounded`, not the nofollow variant).
 - Automated checks read Xvfb pre-composite pixels and the two MIT fixture screenshots only; real-desktop transparency, animated Kitty images and non-PNG formats remain untested.
 
+### Integration card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19, Fish 3.7.0 and a private `xvfb-run -a` display. The owner's desktop was never targeted; the harness piped bytes into Bitty's stdin and read child environments from `/proc`, with no synthetic X11 input.
+
+- RED (unit): `app/session_tests.blood` copied into a `git archive HEAD` tree at `/tmp/opencode/bitty-head-int` (graphics-card commit `a074c23`) made `env -u DISPLAY blood test` exit 2 with `refused=1`, `listed=0` and `unbound_name: shell_env_overlay` at `app/session_tests.blood:23` and `:32`.
+- RED (acceptance): the pre-card binary `target/bitty`, built before this card, made `xvfb-run -a --server-args="-screen 0 1280x800x24" env BITTY_BENCH_PRIVATE_X=1 python3 tests/session_check.py --plain` exit 3 with `[fail] shell BITTY_GRAPHICS=None, want '1'`.
+- Checks: `env -u DISPLAY blood test` exited 0 with `picked=87 passed=87 failed=0 refused=0`; `blood check` exited 0 (`ok: check`); `blood lint` exited 0 with `0 lint findings`; `scripts/vendor --check` exited 0 with the pinned pty/vt/ui.tokens digests.
+- Build and smoke: `env -u DISPLAY scripts/build --check --json` exited 0 with `"ok":true`, a silent 0-byte stdout/stderr smoke run and exit 0 in 4 s.
+- Acceptance: `xvfb-run -a --server-args="-screen 0 1280x800x24" env BITTY_BENCH_PRIVATE_X=1 python3 tests/session_check.py --plain --json` exited 0 with `"ok":true`.
+  * The typed run's interactive Fish child on `/dev/pts/55` read `BITTY_GRAPHICS=1` from `/proc/<pid>/environ` and had no `TMUX`.
+  * A second Bitty launched with `TMUX="/tmp/bitty-session-tmux,1,0"` and an inherited `BITTY_GRAPHICS=1` spawned a shell whose environment read `BITTY_GRAPHICS=0`; typed `exit` then gave exit status 0, a reaped child and no mapped window.
+  * The existing hold-expiry, `/bin/true`, `BITTY_SHELL=/bin/true` and window/reap checks still passed.
+- Non-vacuity: a scratch tree `/tmp/opencode/bitty-integration-mut` rebuilt from the final tree with the tmux branch replaced by an unconditional `"1"` built cleanly and failed with `[fail] shell inside tmux inherited BITTY_GRAPHICS=1`, exit 3. The pre-card binary failure above separately proves the outside-tmux assertion is not vacuous.
+- Guards: `DISPLAY=:1 python3 tests/session_check.py` and bare `xvfb-run -a` without `BITTY_BENCH_PRIVATE_X=1` each exited 4 with `refusing:` before observing any child.
+- Regressions: `tests/window_check.py`, `render_check.py`, `input_check.py`, `history_check.py`, `appearance_check.py`, `fibonacci_check.py`, `tests/tmux.sh` and `tests/graphics_check.py` each exited 0; `scripts/bench --xvfb --self-check` exited 0 with `13 passed`.
+- Banger checkout (`~/coding/ranger-blood`, still 2 commits ahead of `origin/main`, `scripts/bench` unchanged, tree clean and deliberately unpushed): `env -u DISPLAY blood test app/tui/main_tests.blood` exited 0 (`picked=5 executed=5 passed=5`), `blood check core app/tui app/gui` exited 0, and `blood build banger.main --release` exited 0 (`built banger.main -> banger`).
+
+Implementation notes and deviations:
+
+- `app/session.blood` gained the pure `shell_env_overlay(pane_id, tmux_active)` policy and `tmux_active(Option<str>)`: the overlay always tags `BITTY_PANE`, then `BITTY_GRAPHICS=1` outside tmux or `BITTY_GRAPHICS=0` inside one. `"0"` is deliberate because `Pty.EnvPolicy.Overlay` can add or replace entries but never remove them, so an inherited `1` from an outer Bitty is neutralised rather than leaked.
+- `tmux_active` matches Banger by requiring a non-empty `TMUX` value, so `TMUX=""` keeps desktop behaviour. `add_pane` reads `std.sys.Env.var("TMUX")` once per spawn.
+- `std.sys.Env` was added to the declared needs of `add_pane`, `apply_event`, `run_workspace` and `session_demo`; `main` already provides it. No new state was added to `Workspace`.
+- Declared additions beyond the card's two owned paths: `tests/session_check.py` gained `/proc/<pid>/environ` assertions and a nested-tmux run. The variable decision is made per spawn and inherited by the shell, so every Bitty-spawned shell gets the guard.
+
+Accepted risks:
+
+- The tmux decision is made when the shell is spawned. Starting tmux inside a pane later leaves `BITTY_GRAPHICS=1` in the pane's environment and in any tmux server it starts, but Banger checks `TMUX` before the variable, so it still refuses inside tmux.
+- The nested-tmux check uses a synthetic `TMUX` value; a real nested Bitty on the owner's tmux server remains a manual check.
+- Banger checks `KITTY_WINDOW_ID` before `BITTY_GRAPHICS`, so a Bitty launched from Kitty makes Banger advertise images (the same protocol, so this is correct), and an unrelated stale `KITTY_WINDOW_ID` inherited into Bitty would also be read as Kitty support. Bitty does not remove `KITTY_WINDOW_ID`.
+- End-to-end Banger image previews inside Bitty are not automated here; the card proves the exported variable and re-runs Banger's five-case unit test plus its release build. Banger's checkout stays local-only.
+
 ### Review notes
 
-Next, implement the `integration` card: Bitty's session must export `BITTY_GRAPHICS=1` to the shells it spawns (never when `TMUX` is set), because the Banger card only recognizes the variable; without the export the recognition is dead code in real use. Then the `profiles` card. Keep the Kitty PNG path, tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
+Next, implement the `profiles` card. Keep the Kitty PNG path, the `BITTY_GRAPHICS` export with its tmux guard, tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
 
 ### Banger card evidence (local only)
 

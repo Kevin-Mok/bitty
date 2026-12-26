@@ -19,6 +19,29 @@ test "session options carry the shell override and demo paste" {
     assert options.paste_ms == 1200u64
 }
 
+test "shells outside tmux advertise Bitty graphics" {
+    let overlay: Vec<(str, str)> = shell_env_overlay(7u64, false)
+    assert overlay.len() == 2u64
+    assert overlay[0].0 == "BITTY_PANE"
+    assert overlay[0].1 == "7"
+    assert overlay[1].0 == "BITTY_GRAPHICS"
+    assert overlay[1].1 == "1"
+}
+
+test "tmux detection needs a non-empty TMUX value" {
+    assert tmux_active(.Some("/tmp/tmux-1000/default,42,0"))
+    assert !tmux_active(.Some(""))
+    assert !tmux_active(.None)
+}
+
+test "shells inside tmux never advertise Bitty graphics" {
+    let overlay: Vec<(str, str)> = shell_env_overlay(3u64, true)
+    assert overlay.len() == 2u64
+    assert overlay[0].1 == "3"
+    assert overlay[1].0 == "BITTY_GRAPHICS"
+    assert overlay[1].1 == "0"
+}
+
 test "session status codes name every failure stage" {
     assert SESSION_OK == 0u8
     assert SESSION_SPAWN_FAILED == 1u8

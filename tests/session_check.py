@@ -10,6 +10,9 @@ Bitty's session demo and checks:
     file appears), so input is real, not a synthetic self-test;
   * Bitty exits 0, the shell child is reaped (no orphan) and the window closes;
   * the same holds when the demo hold expires without typed input;
+  * the spawned shell inherits `BITTY_GRAPHICS=1` outside tmux, and a Bitty
+    launched with `TMUX` set exports `BITTY_GRAPHICS=0` even when `1` was
+    inherited, so Banger never advertises image support inside tmux;
   * non-vacuity: `/bin/true` never opens a window, and `BITTY_SHELL=/bin/true`
     never yields an interactive child.
 
@@ -95,6 +98,21 @@ def interactive_child(pid):
         if "/dev/pts/" in tty and (argv0 == "fish" or comm.startswith("fish")):
             return child
     return None
+
+
+def child_env(pid):
+    """The child's environment as a dict, or None when it cannot be read."""
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except (FileNotFoundError, PermissionError):
+        return None
+    env = {}
+    for entry in raw.split(b"\0"):
+        if not entry or b"=" not in entry:
+            continue
+        key, value = entry.split(b"=", 1)
+        env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return env
 
 
 def fail(message, plain):
@@ -211,6 +229,18 @@ def main(argv=None):
             return fail("typed input never ran in the shell (no proof file)", args.plain)
         result["steps"]["typed_input"] = str(proof)
 
+        env_of_child = child_env(child)
+        if env_of_child is None:
+            return fail(f"could not read the shell {child} environment", args.plain)
+        if env_of_child.get("BITTY_GRAPHICS") != "1":
+            return fail(
+                f"shell BITTY_GRAPHICS={env_of_child.get('BITTY_GRAPHICS')!r}, want '1'",
+                args.plain,
+            )
+        if "TMUX" in env_of_child:
+            return fail("shell inherited TMUX outside tmux", args.plain)
+        result["steps"]["graphics_export"] = env_of_child["BITTY_GRAPHICS"]
+
         status = bitty.wait(timeout=10)
         if status != 0:
             return fail(f"Bitty exit status {status}, want 0", args.plain)
@@ -238,8 +268,35 @@ def main(argv=None):
             return fail("expiry run left the window mapped", args.plain)
         result["steps"]["hold_expiry"] = True
 
+        # 3. Nested tmux: an inherited BITTY_GRAPHICS=1 must not leak.
+        nested = dict(env)
+        nested["TMUX"] = "/tmp/bitty-session-tmux,1,0"
+        nested["BITTY_GRAPHICS"] = "1"
+        bitty = start_bitty(binary, nested, tmp / "nested.log", args.hold_ms)
+        window = wait_for(lambda: find_bitty(dpy.screen().root), 4.0)
+        if window is None:
+            return fail("Bitty window never appeared for the tmux run", args.plain)
+        child = wait_for(lambda: interactive_child(bitty.pid), 4.0)
+        if child is None:
+            return fail("interactive Fish child never appeared for the tmux run", args.plain)
+        seen.append(child)
+        env_of_child = child_env(child)
+        if env_of_child is None:
+            return fail(f"could not read the shell {child} environment", args.plain)
+        if env_of_child.get("BITTY_GRAPHICS") == "1":
+            return fail("shell inside tmux inherited BITTY_GRAPHICS=1", args.plain)
+        result["steps"]["tmux_graphics"] = env_of_child.get("BITTY_GRAPHICS")
+        assert bitty.stdin is not None
+        bitty.stdin.write(b"exit\n")
+        bitty.stdin.flush()
+        status = bitty.wait(timeout=10)
+        if status != 0:
+            return fail(f"tmux run exit status {status}, want 0", args.plain)
+        if proc_stat(child) is not None:
+            return fail(f"tmux run left shell child {child} alive (orphan)", args.plain)
+
         if not args.skip_nonvacuity:
-            # 3. A binary that never opens a window must fail the check.
+            # 4. A binary that never opens a window must fail the check.
             bitty = start_bitty(Path("/bin/true"), env, tmp / "true.log", 2000)
             status = bitty.wait(timeout=5)
             if status != 0:
@@ -248,7 +305,7 @@ def main(argv=None):
                 return fail("/bin/true somehow produced a Bitty window", args.plain)
             result["steps"]["true_binary_rejected"] = True
 
-            # 4. A shell that is not interactive must not produce a PTY child.
+            # 5. A shell that is not interactive must not produce a PTY child.
             bitty = start_bitty(binary, env, tmp / "noninteractive.log", 2000, shell="/bin/true")
             child = wait_for(lambda: interactive_child(bitty.pid), 2.0)
             if child is not None:
@@ -276,7 +333,7 @@ def main(argv=None):
         except Exception:
             pass
         if not args.keep:
-            for name in ("typed.log", "expiry.log", "true.log", "noninteractive.log"):
+            for name in ("typed.log", "expiry.log", "nested.log", "true.log", "noninteractive.log"):
                 (tmp / name).unlink(missing_ok=True)
             for leftover in tmp.glob("*"):
                 leftover.unlink(missing_ok=True)

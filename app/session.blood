@@ -260,18 +260,38 @@ priv fn publish_title(ws: Workspace) -> bool needs { native.X11 } {
     native.X11.set_title(ws.window, Tabs.title(ws.tabs)) == 0i32
 }
 
+/// Whether a `TMUX` environment value means Bitty runs inside a multiplexer.
+/// Matches Banger: only a non-empty value counts, so an empty `TMUX=""` keeps
+/// the normal desktop behaviour.
+pub fn tmux_active(tmux: Option<str>) -> bool {
+    match tmux {
+        .Some(text) => !text.is_empty(),
+        .None => false,
+    }
+}
+
+/// Shell environment: tag the Fibonacci tab id and advertise Bitty's Kitty
+/// graphics support through `BITTY_GRAPHICS=1`. Inside tmux the value is
+/// forced to `"0"` so an inherited `1` from an outer Bitty cannot leak, because
+/// `Pty.EnvPolicy.Overlay` can add or replace entries but never remove them.
+pub fn shell_env_overlay(pane_id: u64, tmux_active: bool) -> Vec<(str, str)> {
+    let id_text: std.bytes.Bytes = std.bytes.Bytes.new()
+    id_text.push_u64(pane_id)
+    let overlay: Vec<(str, str)> = Vec.new<(str, str)>()
+    overlay.push(("BITTY_PANE", id_text.to_str() ?? "0"))
+    overlay.push(("BITTY_GRAPHICS", if tmux_active { "0" } else { "1" }))
+    overlay
+}
+
 /// Spawn a shell for the newest tab into its freshly computed rectangle.
 priv fn add_pane(mut ws: Workspace) -> bool
-    needs { native.X11, native.Renderer, pty.PtySys, std.os.Libc } {
+    needs { native.X11, native.Renderer, pty.PtySys, std.os.Libc, std.sys.Env } {
     let label: str = program_name(ws.program)
     let id: u64 = Tabs.add(mut ws.tabs, label)
     let _ = reflow(mut ws)
     let rect: Rect = ws.layout.rect(Tabs.focus(ws.tabs))
     let view: View = View.create_tile(ws.surface, rect)
-    let id_text: std.bytes.Bytes = std.bytes.Bytes.new()
-    id_text.push_u64(id)
-    let overlay: Vec<(str, str)> = Vec.new<(str, str)>()
-    overlay.push(("BITTY_PANE", id_text.to_str() ?? "0"))
+    let overlay: Vec<(str, str)> = shell_env_overlay(id, tmux_active(std.sys.Env.var("TMUX")))
     let spawned: pty.Pty = try {
         pty.Pty.spawn(
             ws.program,
@@ -549,7 +569,7 @@ priv fn apply_focused(mut ws: Workspace, ev: InputEvent, action: HostAction,
 /// inside another tile focus it first. When the focused PTY's foreground is
 /// tmux, its bindings win and Bitty's alternatives are translated first.
 priv fn apply_event(mut ws: Workspace, ev: InputEvent) -> i32
-    needs { native.X11, native.Renderer, native.Png, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs } {
+    needs { native.X11, native.Renderer, native.Png, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
     if ws.renaming {
         if ev.kind != INPUT_KEY {
             return 0i32
@@ -732,7 +752,7 @@ priv fn draw_rename(mut ws: Workspace) needs { native.Renderer } {
 /// Runs the tiled shells until the hold expires, the window is closed, or the
 /// last shell exits. Always closes every PTY and reaps every child.
 priv fn run_workspace(move ws: Workspace, hold_ms: u64, paste_text: str, paste_ms: u64) -> u8
-    needs { native.X11, native.Renderer, native.Png, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs } {
+    needs { native.X11, native.Renderer, native.Png, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
     let handle: u64 = ws.window
     let _ = native.X11.set_autopaint(handle, 0i32)
     let _ = reflow(mut ws)
@@ -934,7 +954,7 @@ priv fn destroy(move ws: Workspace) -> bool
 /// PTYs sized to their Fibonacci rectangles, and run until `hold_ms` expires
 /// or the last shell exits.
 pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
-    needs { native.X11, native.Renderer, native.Png, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs } {
+    needs { native.X11, native.Renderer, native.Png, native.Clipboard, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env } {
     let spec = default_spec()
     let width: u32 = if options.width == 0u32 { spec.width } else { options.width }
     let height: u32 = if options.height == 0u32 { spec.height } else { options.height }
