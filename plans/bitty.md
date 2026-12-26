@@ -784,11 +784,23 @@ Accepted risks:
 - `tests/tmux.sh` remains a bounded-poll harness: two runs passed here on a quiet host, but known concurrent load can still time it out.
 - No repository-wide licence is chosen; README and NOTICE state that only, and vendored/fixture MIT terms are preserved.
 
+### Tmux acceptance reliability (re-measured 2026-12-25 22:50)
+
+On a quiet checkout (load average 4.0-4.7 on 12 cores, no foreign Blood builds in this repository) the tmux acceptance still loses a synthetic key about 30% of the time, so it cannot yet support a release-gate claim.
+
+- Ten consecutive standalone runs of `xvfb-run -a --server-args="-screen 0 1600x1000x24" env BITTY_BENCH_PRIVATE_X=1 tests/tmux.sh --plain` gave 7 pass and 3 fail.
+- Failures were always one step of the same class, each in a different phase: `[pane_keys] Alt+Right never translated to tmux M-l`, `[pane_keys] M-l never reached tmux's root table`, `[ctrl_space] prefix never reached the tmux prefix table`, `[alt_q] tmux panes after Alt+Q count is 3, want 2`, and earlier `[alt_n] window_index 0 want 1` and `[ordinary] pane_in_mode 1 want 0`.
+- Failures did not track load: failing runs sat between 4.02 and 4.46 while passing runs sat between 4.36 and 5.75, and the same tree passed five consecutive runs earlier in the day and again in another window.
+- Not attributable to a product change: the preceding delivery commit touches only docs, `scripts/install`, tests and this plan.
+- Isolated evidence still points at synthetic X11 delivery rather than tmux or Bitty parsing: raw tmux 3.4 accepted 100/100 `CSI 27;3;106~` and 100/100 `CSI 1;5D` on a private PTY, and Bitty accepted 200/200 synthetic plain keys on a private display.
+
+Decision: the card's implementation stays verified (every functional step passes on repeated runs and no step has ever failed against real tmux state), but the harness needs a deterministic delivery path - a retried idempotent send after a grace period, or an acknowledgement that the key reached the PTY - before the release gate can rely on it. That is test-tooling work, so it is recorded here as an explicit follow-up instead of being changed during final verification.
+
 ### Review notes
 
 The `profiles` card landed. The `optimize` card then landed: Bitty's own startup is now measured through the gate, and the first shell's startup overlaps window and font initialization. The `delivery` card landed last: the public README, performance note, grouped smoke tests, side-by-side installer and fixture notice are committed together. Keep the Kitty PNG path, the `BITTY_GRAPHICS` export with its tmux guard, tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits, and rerun `tests/delivery_check.py` after any docs or installer change.
 
-Open gate items: the idle loop is a 10 ms poll slice (1.0% CPU with three panes), not the plan's blocking event loop; the release-gate speed boxes need the owner's manual real-desktop runs with normal Fish configuration, i3/picom and randomized launches. Automated startup, p95 and functional boxes pass.
+Open gate items: the idle loop is a 10 ms poll slice (1.0% CPU with three panes), not the plan's blocking event loop; the release-gate speed boxes need the owner's manual real-desktop runs with normal Fish configuration, i3/picom and randomized launches; and the tmux acceptance needs the deterministic delivery path described above before its functional box can support a release claim. Automated startup, p95, fibonacci, graphics, session and live-tmux behaviour pass; the tmux harness is intermittently lossy.
 
 ### Banger card evidence (local only)
 
