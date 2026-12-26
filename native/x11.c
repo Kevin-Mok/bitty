@@ -12,6 +12,8 @@
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -448,6 +450,99 @@ int32_t bitty_x11_hold(uint64_t handle, uint32_t hold_ms) {
         if (drain != 0) {
             return 2;
         }
+    }
+    return 0;
+}
+
+/* Wake flags written to ready[0]. */
+#define BITTY_WAIT_X 1u
+#define BITTY_WAIT_STDIN 2u
+#define BITTY_WAIT_STDIN_GONE 4u
+
+int32_t bitty_x11_wait(uint64_t handle, const int32_t *pty_fds, uint64_t pty_count,
+                       int32_t stdin_fd, uint32_t timeout_ms,
+                       uint32_t *ready, uint64_t ready_len) {
+    BittyX11 *c = bitty_ctx(handle);
+    if (c == NULL || c->dpy == NULL) {
+        return 1;
+    }
+    if (ready == NULL || ready_len < pty_count + 2u) {
+        return 2;
+    }
+    uint64_t nfd = 1u + (stdin_fd >= 0 ? 1u : 0u) + pty_count;
+    struct pollfd *pfds = (struct pollfd *)calloc((size_t)nfd, sizeof(struct pollfd));
+    if (pfds == NULL) {
+        return 2;
+    }
+    pfds[0].fd = ConnectionNumber(c->dpy);
+    pfds[0].events = POLLIN;
+    int stdin_index = -1;
+    uint64_t pty_index = 1u;
+    if (stdin_fd >= 0) {
+        stdin_index = 1;
+        pfds[1].fd = stdin_fd;
+        pfds[1].events = POLLIN;
+        pty_index = 2u;
+    }
+    for (uint64_t i = 0; i < pty_count; i++) {
+        pfds[pty_index + i].fd = pty_fds == NULL ? -1 : pty_fds[i];
+        pfds[pty_index + i].events = POLLIN;
+    }
+
+    /* Send any queued X requests before sleeping so a reply or event can wake us. */
+    XFlush(c->dpy);
+
+    uint64_t deadline = bitty_now_ns() + (uint64_t)timeout_ms * 1000000ull;
+    int rc = 0;
+    for (;;) {
+        uint64_t now = bitty_now_ns();
+        int remain = 0;
+        if (now < deadline) {
+            uint64_t rem_ns = deadline - now;
+            uint64_t ms = (rem_ns + 999999ull) / 1000000ull;
+            remain = ms > (uint64_t)INT_MAX ? INT_MAX : (int)ms;
+        }
+        rc = poll(pfds, (nfds_t)nfd, remain);
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    if (rc < 0) {
+        free(pfds);
+        return 2;
+    }
+
+    uint32_t flags = 0u;
+    if (pfds[0].revents != 0) {
+        flags |= BITTY_WAIT_X;
+    }
+    if (stdin_index >= 0) {
+        short revents = pfds[stdin_index].revents;
+        if ((revents & POLLIN) != 0) {
+            flags |= BITTY_WAIT_STDIN;
+        }
+        if ((revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+            flags |= BITTY_WAIT_STDIN_GONE;
+        }
+    }
+    uint32_t count = 0u;
+    for (uint64_t i = 0; i < pty_count; i++) {
+        if (pfds[pty_index + i].revents != 0) {
+            ready[2u + count] = (uint32_t)i;
+            count += 1u;
+        }
+    }
+    ready[0] = flags;
+    ready[1] = count;
+    free(pfds);
+
+    int drain = bitty_drain(c);
+    if (drain == -2) {
+        return 3;
+    }
+    if (drain != 0) {
+        return 2;
     }
     return 0;
 }

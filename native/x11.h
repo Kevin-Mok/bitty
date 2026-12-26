@@ -17,6 +17,15 @@ int32_t bitty_x11_wait_mapped(uint64_t handle, uint32_t timeout_ms);
 int32_t bitty_x11_resize(uint64_t handle, uint32_t width, uint32_t height);
 /* Pump events for `hold_ms`, repainting on expose and configure. Returns 0. */
 int32_t bitty_x11_hold(uint64_t handle, uint32_t hold_ms);
+/* Block until the X connection, stdin or one of `pty_count` PTY masters is
+   ready, until `timeout_ms` expires, or until the window is closed. X events
+   are drained before returning. `ready` receives [flags, count, indices...]
+   and must hold at least `pty_count + 2` entries; flags are 1 for X activity,
+   2 for readable stdin and 4 for stdin hangup. Returns 0, 3 on window delete
+   and 2 on error. */
+int32_t bitty_x11_wait(uint64_t handle, const int32_t *pty_fds, uint64_t pty_count,
+                       int32_t stdin_fd, uint32_t timeout_ms,
+                       uint32_t *ready, uint64_t ready_len);
 /* Destroy the window and close the display. Returns 0 on success. */
 int32_t bitty_x11_close(uint64_t handle);
 

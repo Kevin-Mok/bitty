@@ -8,6 +8,7 @@ pub extern service X11 {
     fn wait_mapped(handle: u64, timeout_ms: u32) -> i32 = "bitty_x11_wait_mapped"
     fn resize(handle: u64, width: u32, height: u32) -> i32 = "bitty_x11_resize"
     fn hold(handle: u64, hold_ms: u32) -> i32 = "bitty_x11_hold"
+    fn wait(handle: u64, fds: [i32], stdin_fd: i32, timeout_ms: u32, mut ready: [u32]) -> i32 = "bitty_x11_wait"
     fn close(handle: u64) -> i32 = "bitty_x11_close"
     fn depth(handle: u64) -> u32 = "bitty_x11_depth"
     fn alpha(handle: u64) -> u32 = "bitty_x11_alpha"

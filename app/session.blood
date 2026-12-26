@@ -80,6 +80,16 @@ priv enum ReadOutcome {
     Failed,
 }
 
+/// Result of one demo-stdin poll. `Closed` lets the blocking loop stop polling a
+/// pipe at EOF instead of waking on a permanently readable descriptor.
+@derive(Copy)
+priv enum StdinOutcome {
+    Data,
+    Idle,
+    Closed,
+    Failed,
+}
+
 priv fn read_session(mut p: pty.Pty, mut rx: std.bytes.Bytes) -> ReadOutcome needs { pty.PtySys, std.os.Libc } {
     try {
         let n: u64 = p.read_within(mut rx, std.time.millis(0i64))?
@@ -105,33 +115,39 @@ priv fn write_pty(mut p: pty.Pty, bytes: std.bytes.Bytes) -> bool needs { pty.Pt
 /// Forward any demo stdin bytes to the focused PTY. The session check pipes a
 /// typed command in and requires the shell to create a file, so this path is
 /// real input, not a synthetic self-test. A closed stdin is not an error.
-priv fn feed_stdin(mut p: pty.Pty) -> bool needs { pty.PtySys, std.os.Libc } {
+priv fn feed_stdin(mut p: pty.Pty) -> StdinOutcome needs { pty.PtySys, std.os.Libc } {
     let fds: std.os.PollBatch = std.os.poll_batch(0i32, std.os.POLLIN)
     let ready: i32 = try {
         std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), 0i32)?
     } catch {
-        std.os.Errno { .. } => -1i32,
+        std.os.Errno { .. } => return .Idle,
     }
     if ready <= 0i32 {
-        return true
+        return .Idle
     }
     if (fds.items[0].revents & std.os.POLLIN) == 0i16 {
-        return true
+        if (fds.items[0].revents & (std.os.POLLHUP | std.os.POLLERR)) != 0i16 {
+            return .Closed
+        }
+        return .Idle
     }
     let chunk: [u8; 256] = [0; 256]
     let n: i64 = try {
         std.os.Libc.read(0i32, mut chunk)?
     } catch {
-        std.os.Errno { .. } => 0i64,
+        std.os.Errno { .. } => return .Idle,
     }
-    if n <= 0i64 {
-        return true
+    if n == 0i64 {
+        return .Closed
+    }
+    if n < 0i64 {
+        return .Failed
     }
     try {
         p.write_all(chunk[0..n.to_u64()])?
-        true
+        .Data
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { .. } => .Failed,
     }
 }
 
@@ -801,6 +817,40 @@ priv fn draw_rename(mut ws: Workspace) needs { native.Renderer } {
     let _ = native.Renderer.flush(ws.render)
 }
 
+/// Longest sleep while Bitty owns a clipboard selection. Selection requests
+/// arrive on the clipboard display's own connection, which this event loop
+/// cannot poll, so one service tick is the price of keeping the previous
+/// one-tick paste latency. A session that owns no selection has no such cap and
+/// blocks until a real source is ready.
+priv const CLIP_SERVICE_MS: u32 = 10u32
+
+/// Milliseconds until the earliest real deadline, rounded up so pasted/demo
+/// work never runs early. `paste_due` ignores the paste deadline once it fired.
+priv fn wait_timeout_ms(now: u64, deadline: u64, paste_at: u64, paste_due: bool,
+                        service_clip: bool) -> u32 {
+    let until_ns: u64 = if deadline > now { deadline - now } else { 0u64 }
+    if paste_due {
+        if paste_at <= now {
+            return 0u32
+        }
+        let paste_rem: u64 = paste_at - now
+        if paste_rem < until_ns {
+            until_ns = paste_rem
+        }
+    }
+    let ms: u64 = (until_ns + 999_999u64) / 1_000_000u64
+    let capped: u64 = if service_clip && ms > CLIP_SERVICE_MS.to_u64() {
+        CLIP_SERVICE_MS.to_u64()
+    } else {
+        ms
+    }
+    if capped > 0xFFFF_FFFFu64 {
+        0xFFFF_FFFFu32
+    } else {
+        capped.to_u32()
+    }
+}
+
 /// Runs the tiled shells until the hold expires, the window is closed, or the
 /// last shell exits. Always closes every PTY and reaps every child.
 priv fn run_workspace(move ws: Workspace, hold_ms: u64, paste_text: str, paste_ms: u64) -> u8
@@ -815,19 +865,49 @@ priv fn run_workspace(move ws: Workspace, hold_ms: u64, paste_text: str, paste_m
     }
     let started: u64 = std.perf.now_ns()
     let deadline: u64 = started + hold_ms * 1_000_000u64
+    let paste_at: u64 = started + paste_ms * 1_000_000u64
     let pasted: bool = paste_text.len == 0u64 || paste_ms == 0u64
+    let stdin_open: bool = true
+    let fds: std.Vec<i32> = std.Vec.new<i32>()
+    let ready: std.Vec<u32> = std.Vec.new<u32>()
     let outcome: u8 = SESSION_OK
     let running: bool = true
     while running && std.perf.now_ns() < deadline && ws.tabs.count() > 0u64 {
         let forced: bool = false
-        let held: i32 = native.X11.hold(handle, 10u32)
-        if held == 3i32 {
+        // One block until a real source is ready: X, stdin, a PTY, the paste
+        // deadline or the hold deadline. No unconditional periodic wakeup.
+        fds.clear()
+        let p: u64 = 0u64
+        while p < ws.panes.len() {
+            match pty.Pty.wait_handle(ws.panes[p].pty) {
+                .PosixFd(fd) => fds.push(fd),
+                .WindowsPipe(_) => fds.push(-1i32),
+            }
+            p += 1u64
+        }
+        let ready_len: u64 = fds.len() + 2u64
+        ready.clear()
+        while ready.len() < ready_len {
+            ready.push(0u32)
+        }
+        let service_clip: bool = clipboard_owned(ws.clipboard, CLIP_PRIMARY)
+            || clipboard_owned(ws.clipboard, CLIP_CLIPBOARD)
+        let wait_ms: u32 =
+            wait_timeout_ms(std.perf.now_ns(), deadline, paste_at, !pasted, service_clip)
+        // More queued X input than one wake collects: drain without sleeping.
+        let sleep_ms: u32 = if native.X11.input_pending(handle) > 0u32 { 0u32 } else { wait_ms }
+        let stdin_fd: i32 = if stdin_open { 0i32 } else { -1i32 }
+        let woken: i32 = native.X11.wait(handle, std.Vec.view_of(fds), stdin_fd,
+            sleep_ms, mut std.Vec.view_of_mut(mut ready))
+        if woken == 3i32 {
             break
         }
-        if held != 0i32 {
+        if woken != 0i32 {
             outcome = SESSION_IO_FAILED
             break
         }
+        let wake: u32 = ready[0]
+        let pty_ready: u64 = ready[1].to_u64()
         let t: u64 = 0u64
         while t < ws.panes.len() {
             if !ws.panes[t].hist.pump() {
@@ -891,48 +971,52 @@ priv fn run_workspace(move ws: Workspace, hold_ms: u64, paste_text: str, paste_m
             }
             pasted = true
         }
-        // Drain every PTY so background shells never stall on a full buffer.
+        // Read only the PTYs the block reported ready; a quiet pane is skipped,
+        // and a later-ready one wakes the next block by itself.
         let dead: std.Vec<u64> = std.Vec.new<u64>()
         let rx: std.bytes.Bytes = std.bytes.Bytes.new()
-        let p: u64 = 0u64
-        while p < ws.panes.len() {
-            let reads: u64 = 0u64
-            let gone: bool = false
-            let failed: bool = false
-            while reads < 16u64 {
-                rx.clear()
-                match read_session(mut ws.panes[p].pty, mut rx) {
-                    .Bytes(_) => {
-                        if !feed_pane(mut ws.panes[p].view, rx) {
+        let r: u64 = 0u64
+        while r < pty_ready {
+            let pi: u64 = ready[2u64 + r].to_u64()
+            if pi < ws.panes.len() {
+                let reads: u64 = 0u64
+                let gone: bool = false
+                let failed: bool = false
+                while reads < 16u64 {
+                    rx.clear()
+                    match read_session(mut ws.panes[pi].pty, mut rx) {
+                        .Bytes(_) => {
+                            if !feed_pane(mut ws.panes[pi].view, rx) {
+                                failed = true
+                                break
+                            }
+                            if !route_replies(mut ws.panes[pi].pty, mut ws.panes[pi].view) {
+                                failed = true
+                                break
+                            }
+                            reads += 1u64
+                        },
+                        .TimedOut => break,
+                        .Eof => {
+                            gone = true
+                            break
+                        },
+                        .Failed => {
                             failed = true
                             break
-                        }
-                        if !route_replies(mut ws.panes[p].pty, mut ws.panes[p].view) {
-                            failed = true
-                            break
-                        }
-                        reads += 1u64
-                    },
-                    .TimedOut => break,
-                    .Eof => {
-                        gone = true
-                        break
-                    },
-                    .Failed => {
-                        failed = true
-                        break
-                    },
+                        },
+                    }
+                }
+                if failed {
+                    outcome = SESSION_IO_FAILED
+                    running = false
+                    break
+                }
+                if gone {
+                    dead.push(ws.panes[pi].id)
                 }
             }
-            if failed {
-                outcome = SESSION_IO_FAILED
-                running = false
-                break
-            }
-            if gone {
-                dead.push(ws.panes[p].id)
-            }
-            p += 1u64
+            r += 1u64
         }
         if !running {
             break
@@ -956,12 +1040,23 @@ priv fn run_workspace(move ws: Workspace, hold_ms: u64, paste_text: str, paste_m
             }
             d += 1u64
         }
-        match focused_pane(ws) {
-            .Some(pi) => if !feed_stdin(mut ws.panes[pi].pty) {
-                outcome = SESSION_IO_FAILED
-                break
-            },
-            .None => {},
+        if stdin_open {
+            if (wake & 2u32) != 0u32 {
+                match focused_pane(ws) {
+                    .Some(pi) => match feed_stdin(mut ws.panes[pi].pty) {
+                        .Failed => {
+                            outcome = SESSION_IO_FAILED
+                            break
+                        },
+                        .Closed => stdin_open = false,
+                        _ => {},
+                    },
+                    .None => {},
+                }
+            }
+            if (wake & 4u32) != 0u32 {
+                stdin_open = false
+            }
         }
         if !render_all(mut ws, repaint || forced) {
             outcome = SESSION_IO_FAILED
