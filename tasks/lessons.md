@@ -1,3 +1,5 @@
 # Lessons
 
 - `tests/session_check.py` (2026-12-25): the typed run writes `touch <proof>\nexit\n` and only then reads `/proc/<child>/environ`, so a fast Fish exit can make the environment read fail with `could not read the shell <pid> environment`. The failure reproduces on a pristine `git archive HEAD` checkout and is a harness race, not a terminal regression. Read the child environment before sending `exit`, or re-read it while the proof wait is still pending.
+- `native/x11.c` (2026-12-25): `bitty_x11_wait_mapped` trusted a single `MapNotify`. A missed event failed startup after the 2 s timeout and closed the window, which surfaced as a rare benchmark `no viewable window` rejection (about 1 in 100). Also read the map state with `XGetWindowAttributes` each wait slice; startup must not depend on one event arriving.
+- `tests/fibonacci_check.py` (2026-12-25): `wait_for(lambda: pty_children(pid), 6.0)` returned the first non-empty observation, so a partially started tile set failed as soon as one child existed. Poll until the expected count or the deadline, like the tmux `wait_show`/`wait_count` fix, and report the last observation on failure.

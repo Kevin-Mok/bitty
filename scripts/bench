@@ -36,15 +36,15 @@ usage() {
     cat <<'USAGE'
 usage: scripts/bench [--xvfb] [--self-check | --smoke | --compile | --help] [args]
 
-Measure Kitty and st shell-prompt latency on a private Xvfb display.
+Measure Kitty, st and Bitty shell-prompt latency on a private Xvfb display.
 
   --xvfb          relaunch everything under `xvfb-run -a` with the private
                   display marker; the only automated entry point
   --self-check    run bench/test_startup.py (unit + smoke checks)
-  --smoke         one measured sample per terminal (kitty,st)
+  --smoke         one measured sample per terminal (kitty,st,bitty)
   --compile       build bench/probe (target/bench/probe) only
   --samples N     measured samples per terminal (default 5)
-  --terminals T   comma list, default kitty,st
+  --terminals T   comma list, default kitty,st,bitty
   --json PATH     raw results JSON output path
   --plain         ASCII-only output
   --keep-logs     keep failed sample HOME dirs and terminal logs

@@ -283,37 +283,89 @@ pub fn shell_env_overlay(pane_id: u64, tmux_active: bool) -> Vec<(str, str)> {
     overlay
 }
 
+/// Provisional PTY grid used before Xft metrics exist. The pane is resized by
+/// `reflow` as soon as measured cells are known, so a shell started here only
+/// sees the plan's 24x8 minimum for its first moments.
+priv const EARLY_COLS: u16 = 24u16
+priv const EARLY_ROWS: u16 = 8u16
+
+/// Spawn the first shell before the window and font exist, so shell startup
+/// overlaps X11 window creation and the Xft font load. `pane_id` must be the id
+/// the first `Tabs.add` assigns on an empty workspace: `Tabs.new` starts ids at
+/// 1, pinned by `app/tabs_tests.blood`.
+priv fn spawn_shell(program: str, pane_id: u64, tmux: bool) -> Option<pty.Pty>
+    needs { pty.PtySys } {
+    let overlay: Vec<(str, str)> = shell_env_overlay(pane_id, tmux)
+    try {
+        return .Some(pty.Pty.spawn(
+            program,
+            [],
+            pty.SpawnOptions {
+                env: pty.EnvPolicy.Overlay(overlay),
+                size: pty.WinSize.new(EARLY_ROWS, EARLY_COLS),
+            },
+        )?)
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+}
+
+/// Reap a pre-spawned shell when setup fails before the workspace exists.
+priv fn reap_early(move pre: Option<pty.Pty>) -> bool needs { pty.PtySys, std.os.Libc } {
+    match move pre {
+        .Some(child) => {
+            let _ = pty.Pty.close(move child)
+        },
+        .None => {},
+    }
+    true
+}
+
 /// Spawn a shell for the newest tab into its freshly computed rectangle.
 priv fn add_pane(mut ws: Workspace) -> bool
+    needs { native.X11, native.Renderer, pty.PtySys, std.os.Libc, std.sys.Env } {
+    add_pane_with(mut ws, .None)
+}
+
+/// Add one pane, adopting `pre` when the shell was already spawned during
+/// startup. Only the first pane on an empty workspace is ever passed early.
+priv fn add_pane_with(mut ws: Workspace, move pre: Option<pty.Pty>) -> bool
     needs { native.X11, native.Renderer, pty.PtySys, std.os.Libc, std.sys.Env } {
     let label: str = program_name(ws.program)
     let id: u64 = Tabs.add(mut ws.tabs, label)
     let _ = reflow(mut ws)
     let rect: Rect = ws.layout.rect(Tabs.focus(ws.tabs))
     let view: View = View.create_tile(ws.surface, rect)
-    let overlay: Vec<(str, str)> = shell_env_overlay(id, tmux_active(std.sys.Env.var("TMUX")))
-    let spawned: pty.Pty = try {
-        pty.Pty.spawn(
-            ws.program,
-            [],
-            pty.SpawnOptions {
-                env: pty.EnvPolicy.Overlay(overlay),
-                size: pty.WinSize.new(
-                    view.surface.rows.to_u16(),
-                    view.surface.cols.to_u16(),
-                ),
-            },
-        )?
-    } catch {
-        std.sys.IoError { .. } => {
-            let _ = Tabs.close(mut ws.tabs, Tabs.focus(ws.tabs))
-            let _ = reflow(mut ws)
-            return false
+    let child: pty.Pty = match pre {
+        .Some(early) => early,
+        .None => {
+            let overlay: Vec<(str, str)> =
+                shell_env_overlay(id, tmux_active(std.sys.Env.var("TMUX")))
+            let spawned: pty.Pty = try {
+                pty.Pty.spawn(
+                    ws.program,
+                    [],
+                    pty.SpawnOptions {
+                        env: pty.EnvPolicy.Overlay(overlay),
+                        size: pty.WinSize.new(
+                            view.surface.rows.to_u16(),
+                            view.surface.cols.to_u16(),
+                        ),
+                    },
+                )?
+            } catch {
+                std.sys.IoError { .. } => {
+                    let _ = Tabs.close(mut ws.tabs, Tabs.focus(ws.tabs))
+                    let _ = reflow(mut ws)
+                    return false
+                },
+            }
+            spawned
         },
     }
     ws.panes.push(Pane {
         id,
-        pty: spawned,
+        pty: child,
         view,
         hist: History.create(ws.clipboard),
     })
@@ -959,6 +1011,9 @@ pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
     let width: u32 = if options.width == 0u32 { spec.width } else { options.width }
     let height: u32 = if options.height == 0u32 { spec.height } else { options.height }
     let shell: str = if options.program.len == 0u64 { "fish" } else { options.program }
+    // Start the first shell's process before window setup, so its own startup
+    // runs concurrently with X11 map and the Xft font open.
+    let early: Option<pty.Pty> = spawn_shell(shell, 1u64, tmux_active(std.sys.Env.var("TMUX")))
     let window: u64 = native.X11.create(
         width,
         height,
@@ -968,15 +1023,18 @@ pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
         BACKGROUND_B,
     )
     if window == 0u64 {
+        let _ = reap_early(move early)
         return SESSION_WINDOW_FAILED
     }
     if native.X11.wait_mapped(window, 2000u32) != 0i32 {
         let _ = native.X11.close(window)
+        let _ = reap_early(move early)
         return SESSION_WINDOW_FAILED
     }
     let render: u64 = native.Renderer.open(native.X11.window(window), FONT_FAMILY, FONT_SIZE_PT)
     if render == 0u64 {
         let _ = native.X11.close(window)
+        let _ = reap_early(move early)
         return SESSION_RENDER_FAILED
     }
     let geometry: u64 = native.X11.geometry(window)
@@ -1004,6 +1062,7 @@ pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
     if clipboard == 0u64 {
         let _ = native.Renderer.close(render)
         let _ = native.X11.close(window)
+        let _ = reap_early(move early)
         return SESSION_CLIPBOARD_FAILED
     }
     let ws: Workspace = Workspace {
@@ -1020,7 +1079,11 @@ pub fn session_demo(hold_ms: u64, options: SessionOptions) -> u8
         rename_buf: std.bytes.Bytes.new(),
     }
     let tiles: u64 = if options.tiles == 0u64 { 1u64 } else { options.tiles }
-    let t: u64 = 0u64
+    if !add_pane_with(mut ws, move early) {
+        let _ = destroy(move ws)
+        return SESSION_SPAWN_FAILED
+    }
+    let t: u64 = 1u64
     while t < tiles {
         if !add_pane(mut ws) {
             let _ = destroy(move ws)

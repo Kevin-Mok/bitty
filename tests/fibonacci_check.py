@@ -379,7 +379,17 @@ def main(argv=None):
             return fail(f"window is {geometry.width}x{geometry.height}, want {WIN_W}x{WIN_H}", args.plain)
         seen = wait_for(lambda: pty_children(bitty.pid), 6.0, step_s=0.05) or []
         if len(seen) < TILES:
-            return fail(f"only {len(seen)} PTY children for {TILES} tiles", args.plain)
+            # The first shell is spawned before the window opens, so the first
+            # non-empty observation can be a partial count; poll for the full
+            # tile set until the deadline and report the last observation.
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                seen = pty_children(bitty.pid)
+                if len(seen) >= TILES:
+                    break
+                time.sleep(0.05)
+            if len(seen) < TILES:
+                return fail(f"only {len(seen)} PTY children for {TILES} tiles", args.plain)
         if wait_for(lambda: all((ready / f"ready-{i}").exists() for i in (1, 2, 3)), 8.0) is None:
             return fail("pane shells never painted their bands", args.plain)
         time.sleep(0.4)

@@ -233,7 +233,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [ ] banger
 - [x] integration
 - [x] profiles
-- [ ] optimize
+- [x] optimize
 - [ ] delivery
 
 ### Bootstrap card evidence
@@ -700,9 +700,64 @@ Accepted risks:
 - `rsync` is now a minimal-profile build requirement; a checkout without it fails with an actionable exit 3.
 - The `tests/session_check.py` environment race seen in this card's runs was a harness defect and was fixed in the integration harness retry above (environment read now precedes the typed `exit`); this card's product scope is unchanged.
 
+### Optimize card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19, Kitty 0.49.2, st 0.9, Fish 3.7.0 and a private `xvfb-run -a` display at `1280x800x24`. The owner's desktop was never used; every automated run carried `BITTY_BENCH_PRIVATE_X=1`.
+
+Measurement prerequisite (bench had no Bitty target at all):
+
+- RED: `--terminals bitty` against `HEAD`'s `bench/startup.py` exited 2 with `error: unknown terminal(s): bitty (try --help)` before any terminal launch.
+- Harness: `bench/startup.py` now measures `bitty` from `target/bitty` with `BITTY_SESSION_DEMO_MS`, an exact-title Fish wrapper (`exec fish -i -C …`, so Bitty's tab title is the probe title) and `BITTY_WINDOW_WIDTH`/`HEIGHT`; Kitty and st run the same 960x600 window, `Hack Nerd Font Mono` 19pt. The older 80x24/DejaVu numbers are not comparable with this baseline.
+- Window identity: `native/x11.c` now publishes `_NET_WM_PID`; the probe requires exact PID plus exact title and had no PID property to match. A `<title>`-name wrapper keeps the title exact without a new runtime setting.
+- Harness reliability: a dropped synthetic key is retried once for the typed-proof check, and a transient "no viewable window" gets one probe retry; both only affect validation, never the recorded prompt timestamp. `bench/probe.c` also lists root-window candidates when it refuses.
+- Tests: `scripts/bench --xvfb --self-check` exited 0 with `17 passed` (4 new: wrapper title, terminal env, release binary plus matched appearance, Bitty smoke).
+
+Baseline before the optimization (seed 7, 20 samples per terminal, randomized order, 0 rejected): Kitty median 607.55 ms / p95 636.39 ms, st 95.02 / 110.12, Bitty 81.29 / 103.16 (map median 27.7).
+
+Experiment 1 — overlap the first shell's startup with window and font initialization:
+
+| | Hypothesis | Baseline (control) | Candidate | Samples | Median | p95 | Memory | Decision |
+|---|---|---|---|---|---|---|---|---|
+| E1 | Spawn the first PTY before X11 map and the ~13 ms Xft font open; resize the pane once metrics exist | `HEAD` session order | `spawn_shell` + `add_pane_with` adoption, 24x8 provisional grid | 50 + 50, seed 13, bitty only | 82.47 → 68.74 ms (-16.6%) | 117.44 → 99.03 ms (-15.7%) | RSS 14,824 kB at 3 panes (Kitty 190,932 kB); no measurable delta | keep |
+
+- Both A/B runs were 50/50 valid with 0 rejected; both gate runs below are 100/100 valid with 0 rejected.
+- Implementation: `app/session.blood` gained `spawn_shell` (spawns Fish with the tab id and provisional 24x8 PTY), `add_pane_with` (adopts the early PTY, otherwise spawns as before) and `reap_early` (reaps the child on every pre-workspace failure path). `add_pane` remains the later-path wrapper.
+- Reliability fix found by the experiment: two 30-sample candidate runs exposed 1 rejected sample each (`no viewable window`). Root cause was `bitty_x11_wait_mapped` trusting `MapNotify` only: one missed event failed startup after 2 s and closed the window, which the probe correctly refused. The wait now also polls `XGetWindowAttributes` every slice. Since then 100 (seed 41), 200 (seed 51) and 100 (seed 71) bitty-only samples and both 100-sample gate runs rejected 0.
+- Harness fix: the early first shell made `tests/fibonacci_check.py` read its first non-empty sample as the full child count (`only 1 PTY children for 3 tiles`). It now polls for the complete tile set within the same 6 s deadline; assertions unchanged, and `tests/fibonacci_check.py --plain` exits 0.
+
+Release gate (final binary `target/bitty`, daily profile, 1,600,432 bytes, md5 `98916b7f23003b66f766a2075a7a74ea`, two independent runs, 100 samples per terminal):
+
+- Seed 81: Bitty median **67.30 ms** / p95 91.84 / map 27.4; Kitty median 565.29 ms / p95 616.00 / map 187.2. Bitty median is 11.9% of Kitty.
+- Seed 82: Bitty median **65.95 ms** / p95 88.15 / map 27.49; Kitty median 568.31 ms / p95 614.65 / map 186.9. Bitty median is 11.6% of Kitty.
+- Median ≤ 80% of Kitty and p95 ≤ Kitty pass in both runs. Functional checks all pass (below).
+- Further experiments were not needed once the gate passed; the residual post-spawn time is Fish's own startup, which is external work the plan forbids disabling.
+- Other protocol metrics: binary 1,600,432 bytes; idle RSS 14,824 kB and 1.0% CPU over 3 s with three Fish panes (Kitty 190,932 kB and 6.33% with `LIBGL_ALWAYS_SOFTWARE=1`); typing latency is still unmeasured, and the loop is a 10 ms poll slice rather than a fully blocking wait, so the gate's "Blocking event loop" box stays open.
+
+Checks and regressions on the final tree:
+
+- `env -u DISPLAY blood test` exit 0 (`picked=87 passed=87 failed=0`); `blood check` exit 0 (`ok: check`); `blood lint` exit 0 (0 findings); `scripts/vendor --check` exit 0; `env -u DISPLAY scripts/build --check --json` exit 0 with `"ok":true` and a silent smoke run.
+- `scripts/check --plain --json` exit 0 (`{"ok":true,"profile":"all","failures":0}`) for both profiles.
+- `tests/window_check.py`, `render_check.py`, `input_check.py`, `history_check.py`, `appearance_check.py`, `fibonacci_check.py`, `graphics_check.py`, `session_check.py` and `tests/tmux.sh` each exited 0 on the final binary; `scripts/bench --xvfb --self-check` exited 0 with `17 passed`.
+
+Implementation notes and deviations:
+
+- Declared additions beyond "only files justified by each measured bottleneck": `bench/startup.py`, `bench/test_startup.py`, `bench/probe.c` and `scripts/bench` (measurement prerequisite), `tests/fibonacci_check.py` (harness partial-count fix), plus the product files `app/session.blood` and `native/x11.c` (`_NET_WM_PID`, robust map wait).
+- The Bitty sample pays one extra `/bin/sh` exec (the title wrapper) that Kitty and st do not; this handicaps Bitty's measurement by about 1 ms and is left in place to keep the window title exact.
+- `scripts/bench` now defaults to `kitty,st,bitty`; the gate runs use `--terminals kitty,bitty` only.
+
+Accepted risks:
+
+- The matched-appearance change (960x600, Hack Nerd Font Mono 19pt) makes this baseline incomparable with the benchmark card's 80x24/DejaVu 16px numbers; both are recorded.
+- The early pane's first moments run at the 24x8 minimum grid before `reflow` resizes it; a shell that caches its size at exec time could render one reflowed frame. Fish, tmux and the acceptance shells reflow correctly.
+- After the map-wait fix, 400 bitty-only samples and two 100-sample gate runs had 0 rejects, but the flake was rare (about 1 in 100 before); a much longer soak is still the honest confidence bound.
+- Automated numbers come from Xvfb with no window manager and `LIBGL_ALWAYS_SOFTWARE=1` for Kitty; real-desktop i3/picom startup, typing latency and idle behavior remain manual owner checks.
+- p95 has visible run-to-run spread (88-112 ms across runs); the gate margin is still more than 6x, so the decision is robust.
+
 ### Review notes
 
-The `profiles` card landed. The `optimize` card is next, then `delivery`. Keep the Kitty PNG path, the `BITTY_GRAPHICS` export with its tmux guard, tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
+The `profiles` card landed. The `optimize` card then landed: Bitty's own startup is now measured through the gate, and the first shell's startup overlaps window and font initialization. `delivery` is next. Keep the Kitty PNG path, the `BITTY_GRAPHICS` export with its tmux guard, tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
+
+Open gate item for `delivery`: the idle loop is a 10 ms poll slice (1.0% CPU with three panes), not the plan's blocking event loop; startup, p95 and functional boxes pass.
 
 ### Banger card evidence (local only)
 

@@ -339,6 +339,42 @@ def test_sample_environment_is_private(startup, tmp_path):
     assert env["TMPDIR"].startswith(str(tmp_path))
 
 
+def test_bitty_shell_wrapper_takes_the_bench_title(startup, tmp_path):
+    """The wrapper basename is Bitty's tab title, so the probe title matches."""
+    title = "bitty-bench-bitty-wrapper"
+    wrapper = tmp_path / "bin" / title
+    startup.bitty_shell_wrapper(wrapper, title, "BITTY-wrapper")
+    assert wrapper.name == title
+    text = wrapper.read_text()
+    assert text.startswith("#!/bin/sh\nexec fish -i -C ")
+    assert "function fish_prompt" in text
+    assert "function fish_title" in text
+    assert wrapper.stat().st_mode & 0o777 == 0o755
+
+
+def test_bitty_terminal_env_is_private_and_matched(startup, tmp_path):
+    env = startup.sample_env(tmp_path / "home", "bitty-bench-test")
+    startup.terminal_env(
+        "bitty", env, tmp_path / "work", "bitty-bench-bitty-env", "BITTY-env"
+    )
+    assert env["BITTY_SHELL"] == str(tmp_path / "work" / "bin" / "bitty-bench-bitty-env")
+    assert os.access(env["BITTY_SHELL"], os.X_OK)
+    assert env["BITTY_WINDOW_WIDTH"] == str(startup.WINDOW_WIDTH)
+    assert env["BITTY_WINDOW_HEIGHT"] == str(startup.WINDOW_HEIGHT)
+    assert int(env["BITTY_SESSION_DEMO_MS"]) > 0
+    assert env["HOME"] == str(tmp_path / "home")
+
+
+def test_bitty_uses_the_release_binary_and_matched_appearance(startup):
+    assert startup.terminal_command(
+        "bitty", "bitty-bench-bitty-cmd", "BITTY-cmd"
+    ) == [str(startup.BITTY_BIN)]
+    assert startup.terminal_available("bitty") is startup.BITTY_BIN.is_file()
+    kitty = " ".join(startup.terminal_command("kitty", "bitty-bench-bitty-cmd", "BITTY-cmd"))
+    assert startup.FONT_FAMILY in kitty
+    assert f"initial_window_width={startup.WINDOW_WIDTH}" in kitty
+
+
 def test_smoke_measures_kitty_and_st(startup, tmp_path):
     json_path = tmp_path / "smoke.json"
     env = private_env()
@@ -368,3 +404,30 @@ def test_smoke_measures_kitty_and_st(startup, tmp_path):
         assert sample["prompt_nonce"] is True
         assert sample["typed_proof"] is True
         assert sample["home"] != os.environ.get("HOME")
+
+
+def test_smoke_measures_bitty(startup, tmp_path):
+    """Bitty's own startup is measured with the shared blank-window rules."""
+    json_path = tmp_path / "smoke-bitty.json"
+    proc = run(
+        [
+            sys.executable, str(STARTUP),
+            "--smoke",
+            "--samples", "1",
+            "--terminals", "bitty",
+            "--json", str(json_path),
+            "--plain",
+        ],
+        private_env(),
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    payload = json.loads(json_path.read_text())
+    assert set(payload["summary"]) == {"bitty"}
+    sample = payload["samples"][0]
+    assert sample["blank"] is False
+    assert sample["responsive"] is True
+    assert sample["prompt_nonce"] is True
+    assert sample["typed_proof"] is True
+    assert sample["prompt_ms"] > 0
+    assert sample["home"] != os.environ.get("HOME")

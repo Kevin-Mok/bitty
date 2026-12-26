@@ -9,6 +9,7 @@
 #include "x11.h"
 
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <errno.h>
 #include <stdint.h>
@@ -16,6 +17,7 @@
 #include <string.h>
 #include <sys/select.h>
 #include <time.h>
+#include <unistd.h>
 
 /* Input event kinds shared with `native/x11.blood` and `app/input.blood`. */
 #define BITTY_INPUT_KEY 1u
@@ -340,6 +342,14 @@ uint64_t bitty_x11_create(uint32_t width, uint32_t height, uint8_t alpha,
     if (wm_delete != None) {
         XSetWMProtocols(dpy, c->win, &wm_delete, 1);
     }
+    /* Window managers, compositors and the benchmark probe identify a
+       window by exact PID; without this they can only guess by title. */
+    Atom net_pid = XInternAtom(dpy, "_NET_WM_PID", False);
+    if (net_pid != None) {
+        long pid = (long)getpid();
+        XChangeProperty(dpy, c->win, net_pid, XA_CARDINAL, 32, PropModeReplace,
+                        (unsigned char *)&pid, 1);
+    }
     XMapRaised(dpy, c->win);
     XFlush(dpy);
     return (uint64_t)(uintptr_t)c;
@@ -352,6 +362,13 @@ int32_t bitty_x11_wait_mapped(uint64_t handle, uint32_t timeout_ms) {
     }
     uint64_t deadline = bitty_now_ns() + (uint64_t)timeout_ms * 1000000ull;
     while (c->mapped == 0) {
+        /* Also read the map state directly: a MapNotify can be missed when
+           another client's requests interleave, and a startup must not fail on
+           a lost event. */
+        bitty_update_geometry(c);
+        if (c->mapped != 0) {
+            break;
+        }
         uint64_t now = bitty_now_ns();
         if (now >= deadline) {
             return 1;

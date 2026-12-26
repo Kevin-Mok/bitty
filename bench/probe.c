@@ -424,6 +424,47 @@ static int window_matches(Display *dpy, Window win, unsigned long want_pid,
     return ok;
 }
 
+static void dump_candidates(Display *dpy, Atom pid_atom, Atom net_name_atom) {
+    Window root_ret, parent_ret;
+    Window *children = NULL;
+    unsigned int n_children = 0;
+    if (XQueryTree(dpy, DefaultRootWindow(dpy), &root_ret, &parent_ret, &children,
+                  &n_children) == 0)
+        return;
+    fprintf(stderr, "candidates: %u root children\n", n_children);
+    for (unsigned int i = 0; i < n_children; i++) {
+        XWindowAttributes attr;
+        memset(&attr, 0, sizeof attr);
+        if (!XGetWindowAttributes(dpy, children[i], &attr)) {
+            fprintf(stderr, "  win 0x%lx unreadable\n", children[i]);
+            continue;
+        }
+        Atom at; int fmt; unsigned long n = 0, after = 0;
+        unsigned char *data = NULL;
+        unsigned long wpid = 0;
+        if (XGetWindowProperty(dpy, children[i], pid_atom, 0, 1, False,
+                               XA_CARDINAL, &at, &fmt, &n, &after, &data) ==
+                Success && data != NULL && fmt == 32 && n >= 1)
+            wpid = ((unsigned long *)data)[0];
+        if (data != NULL)
+            XFree(data);
+        char *nm = NULL;
+        if (XGetWindowProperty(dpy, children[i], net_name_atom, 0, 256, False,
+                               AnyPropertyType, &at, &fmt, &n, &after,
+                               (unsigned char **)&nm) == Success && nm != NULL) {
+            if (fmt == 8)
+                fprintf(stderr, "  win 0x%lx pid=%lu viewable=%d name=%s\n",
+                        children[i], wpid, attr.map_state == IsViewable, nm);
+            else
+                fprintf(stderr, "  win 0x%lx pid=%lu viewable=%d name-format=%d\n",
+                        children[i], wpid, attr.map_state == IsViewable, fmt);
+            XFree(nm);
+        }
+    }
+    if (children != NULL)
+        XFree(children);
+}
+
 static Window find_window(Display *dpy, Window root, unsigned long want_pid,
                           const char *want_title, Atom pid_atom,
                           Atom net_name_atom, int depth) {
@@ -651,6 +692,7 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "error: no viewable window with pid=%lu and exact title \"%s\" "
                 "within %dms (refusing to guess)\n", pid, title, timeout_ms);
+        dump_candidates(g_dpy, pid_atom, net_name_atom);
         XCloseDisplay(g_dpy);
         return 6;
     }

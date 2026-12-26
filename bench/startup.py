@@ -2,7 +2,7 @@
 """Bitty startup benchmark: private-Xvfb-only measurement harness.
 
 Measures time from terminal spawn to a *visible, responsive* shell prompt for
-Kitty and st. A window that maps but never renders text is a blank-window
+Kitty, st and Bitty. A window that maps but never renders text is a blank-window
 false positive and is rejected.
 
 Safety:
@@ -25,6 +25,7 @@ import json
 import math
 import os
 import random
+import shlex
 import shutil
 import signal
 import subprocess
@@ -46,7 +47,15 @@ EXIT_MISSING = 6
 EXIT_UNRESPONSIVE = 7
 EXIT_NO_FISH = 8
 
-TERMINALS = ("kitty", "st")
+TERMINALS = ("kitty", "st", "bitty")
+
+# Matched appearance: every terminal gets the desktop window size and font
+# baseline, so the release gate compares rendering work, not configuration.
+WINDOW_WIDTH = 960
+WINDOW_HEIGHT = 600
+FONT_FAMILY = "Hack Nerd Font Mono"
+FONT_SIZE_PT = 19
+BITTY_BIN = ROOT / "target" / "bitty"
 
 _active: list[tuple[int, str]] = []
 
@@ -330,6 +339,25 @@ def _safe_token(value: str) -> bool:
     return bool(value) and all(c.isalnum() or c in "-_" for c in value)
 
 
+def bitty_shell_wrapper(path: Path, title: str, nonce: str) -> None:
+    """Write a shell-named Fish launcher so Bitty's tab title is the bench title.
+
+    Bitty publishes its focused tab name as the window title, so the wrapper's
+    basename must equal the exact title the probe matches. The wrapper `exec`s
+    Fish with the same `-C` functions Kitty and st receive, replacing the
+    process instead of adding a second shell layer.
+    """
+    argv = [
+        "fish", "-i",
+        "-C", fish_prompt_function(nonce),
+        "-C", fish_title_function(title),
+    ]
+    body = "#!/bin/sh\nexec " + " ".join(shlex.quote(arg) for arg in argv) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    path.chmod(0o755)
+
+
 def terminal_command(terminal: str, title: str, nonce: str) -> list[str]:
     shell = [
         "fish", "-i",
@@ -340,10 +368,10 @@ def terminal_command(terminal: str, title: str, nonce: str) -> list[str]:
         return [
             shutil.which("kitty") or "kitty",
             "--title", title,
-            "-o", "initial_window_width=80c",
-            "-o", "initial_window_height=24c",
-            "-o", "font_family=DejaVu Sans Mono",
-            "-o", "font_size=16",
+            "-o", f"initial_window_width={WINDOW_WIDTH}",
+            "-o", f"initial_window_height={WINDOW_HEIGHT}",
+            "-o", f"font_family={FONT_FAMILY}",
+            "-o", f"font_size={FONT_SIZE_PT}",
             "-o", "confirm_os_window_close=0",
             *shell,
         ]
@@ -351,14 +379,37 @@ def terminal_command(terminal: str, title: str, nonce: str) -> list[str]:
         return [
             shutil.which("st") or "st",
             "-t", title,
-            "-f", "DejaVu Sans Mono:pixelsize=16",
-            "-g", "80x24",
+            "-f", f"{FONT_FAMILY}:pixelsize={FONT_SIZE_PT}",
+            "-g", "60x18",
             "-e", *shell,
         ]
+    if terminal == "bitty":
+        return [str(BITTY_BIN)]
     raise ValueError(f"unknown terminal: {terminal}")
 
 
+def terminal_env(terminal: str, env: dict[str, str], work: Path, title: str,
+                 nonce: str) -> None:
+    """Apply the per-terminal environment a measured launch needs."""
+    if terminal != "bitty":
+        return
+    bin_dir = work / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    wrapper = bin_dir / title
+    bitty_shell_wrapper(wrapper, title, nonce)
+    env.update(
+        {
+            "BITTY_SESSION_DEMO_MS": "30000",
+            "BITTY_SHELL": str(wrapper),
+            "BITTY_WINDOW_WIDTH": str(WINDOW_WIDTH),
+            "BITTY_WINDOW_HEIGHT": str(WINDOW_HEIGHT),
+        }
+    )
+
+
 def terminal_available(terminal: str) -> bool:
+    if terminal == "bitty":
+        return BITTY_BIN.is_file() and os.access(BITTY_BIN, os.X_OK)
     return shutil.which(terminal) is not None
 
 
@@ -444,6 +495,7 @@ def run_sample(probe: Path, terminal: str, index: int, run_id: str,
     env = sample_env(home, socket_name)
     if terminal == "kitty":
         env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+    terminal_env(terminal, env, work, title, nonce)
     logs = work / "terminal.log"
     prompt_nonce_path = home / "prompt-nonce"
     typed_proof_path = home / "typed-proof"
@@ -465,13 +517,33 @@ def run_sample(probe: Path, terminal: str, index: int, run_id: str,
     probe_err = ""
     prompt_file = False
     typed_proof = False
+    typed_retry = False
+    window_retry = False
     try:
         probe_exit, payload, probe_err = run_probe(
             probe, title, proc.pid, start_ns, timeout_ms, prompt_nonce_path
         )
+        # A transient X query must not be reported as a missing window; a real
+        # missing window still fails the immediate retry. Prompt timing stays
+        # measured from the original terminal spawn.
+        if probe_exit == EXIT_MISSING:
+            probe_exit, payload, probe_err = run_probe(
+                probe, title, proc.pid, start_ns, timeout_ms, prompt_nonce_path
+            )
+            window_retry = True
         # Keep the shell alive while it executes the typed command.
         if probe_exit == EXIT_OK:
             typed_proof = wait_for_file(typed_proof_path, 2.5)
+        # A cold display can drop the first synthetic key after a fresh map;
+        # re-typing is a validation retry only and never changes the timing
+        # sample, which stays the first probe's prompt measurement.
+        if probe_exit == EXIT_OK and not typed_proof:
+            retry_exit, _retry_payload, _retry_err = run_probe(
+                probe, title, proc.pid, start_ns, timeout_ms, prompt_nonce_path
+            )
+            if retry_exit == EXIT_OK:
+                typed_retry = True
+                typed_proof = wait_for_file(typed_proof_path, 2.5)
         prompt_file = wait_for_text(prompt_nonce_path, nonce, 0.5)
     finally:
         _terminate(proc.pid, terminal)
@@ -492,6 +564,8 @@ def run_sample(probe: Path, terminal: str, index: int, run_id: str,
         "responsive": responsive,
         "prompt_nonce": prompt_file,
         "typed_proof": typed_proof,
+        "typed_retry": typed_retry,
+        "window_retry": window_retry,
         "map_ms": None,
         "prompt_ms": None,
         "content_pixels": None,
@@ -702,7 +776,7 @@ def main(argv: list[str] | None = None) -> int:
         help="one sample per terminal (used by the self-check)",
     )
     parser.add_argument("--samples", type=int, default=5, help="samples per terminal (default 5)")
-    parser.add_argument("--terminals", default="kitty,st", help="comma list (default kitty,st)")
+    parser.add_argument("--terminals", default="kitty,st,bitty", help="comma list (default kitty,st,bitty)")
     parser.add_argument("--seed", type=int, default=0, help="randomized launch-order seed")
     parser.add_argument("--timeout-ms", type=int, default=8000, help="per-sample prompt timeout")
     parser.add_argument("--json", default="", help="write raw results JSON to this path")
