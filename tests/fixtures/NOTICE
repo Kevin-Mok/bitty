@@ -1,0 +1,14 @@
+# Banger fixture provenance
+
+`tests/fixtures/banger-code-preview.png` and
+`tests/fixtures/banger-window-grid.png` are byte-for-byte copies of screenshots
+from the Banger project's `assets/` directory:
+
+- Source: https://github.com/Kevin-Mok/banger
+- Upstream revision used: `b55e9d3` (`assets/`)
+- Licence: MIT (`Copyright (c) 2026 Anomaly`)
+- Use here: deterministic Kitty image-protocol acceptance pixels for
+  `tests/graphics_check.py`; no modification, no metadata added.
+
+The fixtures are test-only inputs. They are not distributed as Bitty artwork,
+and Banger's own licence and attribution remain in its repository.

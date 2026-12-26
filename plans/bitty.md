@@ -234,7 +234,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] integration
 - [x] profiles
 - [x] optimize
-- [ ] delivery
+- [x] delivery
 
 ### Bootstrap card evidence
 
@@ -753,11 +753,42 @@ Accepted risks:
 - Automated numbers come from Xvfb with no window manager and `LIBGL_ALWAYS_SOFTWARE=1` for Kitty; real-desktop i3/picom startup, typing latency and idle behavior remain manual owner checks.
 - p95 has visible run-to-run spread (88-112 ms across runs); the gate margin is still more than 6x, so the decision is robust.
 
+### Delivery card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19. Docs, install and rollback checks ran without an X display; the regression harnesses used a private `xvfb-run -a` display and the owner's desktop was never targeted.
+
+- RED: `env -u DISPLAY python3 tests/delivery_check.py --plain` exited 3 with `[fail] README still shows the stale bootstrap status` before the docs and installer existed; `scripts/install` was absent, so the install-contract checks could not even run.
+- GREEN: `env -u DISPLAY python3 tests/delivery_check.py --plain --json` exited 0 with `"ok":true` and every step true: docs markers, fixture notice, help, unknown flag, missing-binary refusal, dry-run, check, install, installed smoke exit 0, idempotent reinstall, foreign-file refusal, forced overwrite, uninstall and clean rollback.
+- Side-by-side acceptance at the real user prefix: `env -u DISPLAY scripts/install --check --plain` exited 0 (`installed: false`, prefix writable), `scripts/install --plain` exited 0 and wrote `~/.local/bin/bitty` (mode 755, 1,601,648 B) plus `~/.local/share/bitty/manifest` with `binary_sha256 8d7178f38c5337d4af037d78c60aa4cd79b14220ab62b8e0552dedf1fb83790b` matching `target/bitty`; the installed binary exited 0 with 0-byte stdout/stderr; `scripts/install --uninstall --plain` exited 0 and removed only those two files, leaving no `~/.local/bin/bitty` or `~/.local/share/bitty` and touching no Kitty, i3 or compositor setting.
+- Non-vacuity: `scripts/install --check --binary target/definitely-missing` exited 3; an unowned `bin/bitty` made a plain install exit 3 naming `--force` and left the foreign file byte-identical; `--force` restored the Bitty hash. The harness asserts each of these instead of only checking exit 0.
+- Build reproducibility: two consecutive `env -u DISPLAY scripts/build --check --json` runs exited 0 and produced the same `sha256 8d7178f38c5337d4af037d78c60aa4cd79b14220ab62b8e0552dedf1fb83790b`. The 1,601,648-byte daily binary has md5 `98916b7f23003b66f766a2075a7a74ea`, the optimize gate's hash; the optimize section's 1,600,432-byte figure is superseded by this measurement. The minimal binary is 1,593,456 bytes.
+- Checks: `env -u DISPLAY blood check` exit 0 (`ok: check`); `blood test` exit 0 (`picked=87 passed=87 failed=0 refused=0`); `blood lint` exit 0 (`0 lint findings`); `scripts/vendor --check` exit 0; `env -u DISPLAY scripts/build --check --json` exit 0 with `"ok":true` and a silent smoke run; `scripts/check --plain --json` exit 0 (`{"ok":true,"profile":"all","failures":0}`, 15 steps).
+- Regressions: `scripts/bench --xvfb --self-check` exit 0 (`17 passed`); `tests/window_check.py`, `render_check.py`, `session_check.py`, `input_check.py`, `appearance_check.py`, `history_check.py`, `fibonacci_check.py` (1600x1000x24) and `graphics_check.py` each exited 0; `tests/tmux.sh` exited 0 twice at 1600x1000x24. A fresh 5-sample Bitty-only bench run exited 0 with 5/5 valid and 0 rejected (median 70.55 ms; small-sample evidence, not the gate).
+- Orchestrator reruns after the worker was interrupted: `tests/delivery_check.py` exit 0 (including the added foreign-file uninstall refusal), two identical `scripts/build --check --json` runs exit 0 with sha256 `8d7178f3…790b`, `scripts/check --json` exit 0 (`failures:0`), `scripts/bench --xvfb --self-check` exit 0 (`17 passed`), 5-sample Bitty bench exit 0 (5/5 valid, 0 rejected, median 70.55 ms), `tests/session_check.py` and `tests/fibonacci_check.py` exit 0. `tests/tmux.sh` failed once at `[alt_n]` (stale `window_index`, the known bounded-poll flake at load average 4-5) and then passed twice with no product change; treat it as the documented harness flake, not a delivery regression.
+- Orchestrator correction: the worker's `docs/performance.md` table also listed two unrecorded 100-sample rows (`rerun 1`/`rerun 2`). Those numbers matched no JSON under `.harness/bitty/bench/`, so they were removed; the table and this evidence now claim only the two gate runs the optimize card recorded (seeds 81 and 82), each 100/100 valid and 0 rejected.
+- Cleanup: after every run `/tmp/.X11-unix` held only `X1`, no `Xvfb`, `target/bitty`, `bitty-bench` or `bitty-tmux` process remained, and the install/rollback left no Bitty files in `~/.local`.
+
+Implementation notes and deviations:
+
+- `README.md` is rewritten as the public operating surface: current status, what works, build, side-by-side install, run mode, benchmark, checks, profiles, rollback, known limitations and fixture attribution. It states plainly that the default executable exits 0 and that `BITTY_SESSION_DEMO_MS` is the current interactive entry, and it does not claim the release gate.
+- `docs/performance.md` records the coverage table, release gate, environment, the two 100-sample private-Xvfb gate runs, the E1 experiment, other metrics, reproduction commands, the manual real-desktop protocol and rollback. `docs/smoke-tests.md` groups every scripted and manual check under `Action`/`Expected`, including install/rollback, the real-desktop protocol and cleanup.
+- `scripts/install` copies one executable and writes a hash manifest; `--check` smoke-runs the source and verifies the prefix, `--dry-run` writes nothing, `--uninstall` refuses a hash-mismatched or unowned file and removes only manifest-tracked paths. Exit codes are 0 success, 2 usage and 3 refusal/failure; emoji output has `--plain`, and `--json` prints one result object.
+- `tests/fixtures/NOTICE` records the Banger MIT provenance (`Copyright (c) 2026 Anomaly`, revision `b55e9d3`) for the two copied PNGs, without host paths.
+- `tests/delivery_check.py` is the card acceptance harness; it is display-free, uses only a throwaway prefix, and declares the new test and notice as additions beyond the four owned paths.
+
+Accepted risks:
+
+- Installation installs a binary only. There is still no default interactive startup mode, so `BITTY_SESSION_DEMO_MS=<ms>` remains the documented run path until a later card adds it; the README says so instead of implying a drop-in terminal.
+- The release gate's real-desktop, normal-Fish, i3/picom and typing-latency runs remain manual owner work, and the idle loop is still a 10 ms poll slice rather than a blocking event loop. Those completion boxes stay open.
+- The installer trusts `target/bitty` after a hash check and does not build it; `--check` fails with an actionable message when the binary is missing or prints output.
+- `tests/tmux.sh` remains a bounded-poll harness: two runs passed here on a quiet host, but known concurrent load can still time it out.
+- No repository-wide licence is chosen; README and NOTICE state that only, and vendored/fixture MIT terms are preserved.
+
 ### Review notes
 
-The `profiles` card landed. The `optimize` card then landed: Bitty's own startup is now measured through the gate, and the first shell's startup overlaps window and font initialization. `delivery` is next. Keep the Kitty PNG path, the `BITTY_GRAPHICS` export with its tmux guard, tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
+The `profiles` card landed. The `optimize` card then landed: Bitty's own startup is now measured through the gate, and the first shell's startup overlaps window and font initialization. The `delivery` card landed last: the public README, performance note, grouped smoke tests, side-by-side installer and fixture notice are committed together. Keep the Kitty PNG path, the `BITTY_GRAPHICS` export with its tmux guard, tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits, and rerun `tests/delivery_check.py` after any docs or installer change.
 
-Open gate item for `delivery`: the idle loop is a 10 ms poll slice (1.0% CPU with three panes), not the plan's blocking event loop; startup, p95 and functional boxes pass.
+Open gate items: the idle loop is a 10 ms poll slice (1.0% CPU with three panes), not the plan's blocking event loop; the release-gate speed boxes need the owner's manual real-desktop runs with normal Fish configuration, i3/picom and randomized launches. Automated startup, p95 and functional boxes pass.
 
 ### Banger card evidence (local only)
 
