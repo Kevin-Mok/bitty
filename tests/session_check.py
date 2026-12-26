@@ -222,14 +222,10 @@ def main(argv=None):
         result["steps"]["interactive_shell"] = {"pid": child,
                                                 "tty": os.readlink(f"/proc/{child}/fd/0")}
 
-        assert bitty.stdin is not None
-        bitty.stdin.write(f"touch {proof}\nexit\n".encode())
-        bitty.stdin.flush()
-        if wait_for(lambda: proof.exists() or None, 5.0) is None:
-            return fail("typed input never ran in the shell (no proof file)", args.plain)
-        result["steps"]["typed_input"] = str(proof)
-
-        env_of_child = child_env(child)
+        # Read the environment now, while the shell is definitely alive: a fast
+        # Fish exit removes /proc/<pid>/environ, so `exit` must stay untyped
+        # until every environment assertion has run.
+        env_of_child = wait_for(lambda: child_env(child), 1.0)
         if env_of_child is None:
             return fail(f"could not read the shell {child} environment", args.plain)
         if env_of_child.get("BITTY_GRAPHICS") != "1":
@@ -241,6 +237,15 @@ def main(argv=None):
             return fail("shell inherited TMUX outside tmux", args.plain)
         result["steps"]["graphics_export"] = env_of_child["BITTY_GRAPHICS"]
 
+        assert bitty.stdin is not None
+        bitty.stdin.write(f"touch {proof}\n".encode())
+        bitty.stdin.flush()
+        if wait_for(lambda: proof.exists() or None, 5.0) is None:
+            return fail("typed input never ran in the shell (no proof file)", args.plain)
+        result["steps"]["typed_input"] = str(proof)
+
+        bitty.stdin.write(b"exit\n")
+        bitty.stdin.flush()
         status = bitty.wait(timeout=10)
         if status != 0:
             return fail(f"Bitty exit status {status}, want 0", args.plain)
@@ -280,7 +285,7 @@ def main(argv=None):
         if child is None:
             return fail("interactive Fish child never appeared for the tmux run", args.plain)
         seen.append(child)
-        env_of_child = child_env(child)
+        env_of_child = wait_for(lambda: child_env(child), 1.0)
         if env_of_child is None:
             return fail(f"could not read the shell {child} environment", args.plain)
         if env_of_child.get("BITTY_GRAPHICS") == "1":

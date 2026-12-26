@@ -659,6 +659,16 @@ Accepted risks:
 - Banger checks `KITTY_WINDOW_ID` before `BITTY_GRAPHICS`, so a Bitty launched from Kitty makes Banger advertise images (the same protocol, so this is correct), and an unrelated stale `KITTY_WINDOW_ID` inherited into Bitty would also be read as Kitty support. Bitty does not remove `KITTY_WINDOW_ID`.
 - End-to-end Banger image previews inside Bitty are not automated here; the card proves the exported variable and re-runs Banger's five-case unit test plus its release build. Banger's checkout stays local-only.
 
+### Integration harness retry (2026-12-25)
+
+The product change above stood, but the orchestrator rejected the harness it added: the typed run wrote `touch <proof>\nexit\n` and only then read `/proc/<child>/environ`, so a fast Fish exit deleted the environment file first. The measured symptom on `048de25` was `[fail] could not read the shell 123734/123802/125094 environment` in 2 of 4 standalone runs and once inside the 8-harness batch.
+
+- Fix in `tests/session_check.py` only: the typed run now reads the child environment behind a 1 s grace retry immediately after the interactive child appears, asserts `BITTY_GRAPHICS=1` and the absent `TMUX`, and only then types `touch <proof>`, waits for the proof, and finally types `exit`. The nested run uses the same environment grace retry before its typed `exit`. Every existing assertion, the typed-input proof, hold expiry, `/bin/true` and non-interactive rejections are unchanged; no product code or exported-value logic changed.
+- Standalone acceptance: `xvfb-run -a --server-args="-screen 0 1280x800x24" env BITTY_BENCH_PRIVATE_X=1 python3 tests/session_check.py --plain` exited 0 on ten consecutive runs, each printing `[ok] Fish session starts, accepts typed input, exits and reaps cleanly` (`0` failures).
+- Batched acceptance: window, render, input, history, appearance, fibonacci, graphics and `tests/tmux.sh` each exited 0 at 1600x1000x24, then `tests/session_check.py --plain` exited 0 at 1280x800x24 after them.
+- Checks: `env -u DISPLAY blood test` exited 0 (`picked=87 executed=12 passed=87 failed=0`); `blood check` exited 0 (`ok: check`); `blood lint` exited 0 (`0 lint findings`); `scripts/vendor --check` exited 0; `env -u DISPLAY scripts/build --check --json` exited 0 with `"ok":true` and a silent smoke run; `scripts/bench --xvfb --self-check` exited 0 with `13 passed`.
+- Cleanup: `/tmp/.X11-unix` holds only `X1`, no `Xvfb` or `target/bitty` process remains, and the owner's Kitty stayed alive; no run used `DISPLAY=:1`.
+
 ### Profiles card evidence
 
 Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19 and `rsync`. Builds used no display; the functional regressions below used a private `xvfb-run -a` display.
@@ -688,7 +698,7 @@ Accepted risks:
 - The staged minimal tree is deleted and rebuilt on every build, so a minimal build pays a cold Blood compile instead of reusing the daily cache. It is 8,192 bytes smaller than the daily binary (`1,592,240` vs `1,600,432`), and size is not a release gate.
 - `scripts/check` asserts direct `NEEDED` entries, not `ldd`: `libfreetype` pulls `libpng16` transitively through `libXft`, so `ldd` alone cannot distinguish a direct image dependency.
 - `rsync` is now a minimal-profile build requirement; a checkout without it fails with an actionable exit 3.
-- The flaky `tests/session_check.py` environment read remains unfixed and belongs to the harness, not this card.
+- The `tests/session_check.py` environment race seen in this card's runs was a harness defect and was fixed in the integration harness retry above (environment read now precedes the typed `exit`); this card's product scope is unchanged.
 
 ### Review notes
 
