@@ -9,7 +9,7 @@ everything from the checkout root; no step needs `sudo`.
 
 | Action | Expected |
 |---|---|
-| `blood --version` | `blood 0.0.22 (...)` and exit 0 |
+| `blood --version` | `blood 0.0.22 (...)` and exit 0; a newer install (0.0.23+) also builds, but every build/check command then needs `BLOOD_TOOLCHAIN=0.0.22` until the checkout pin is raised |
 | `/usr/lib/llvm-19/bin/clang --version` (or `clang`) | Clang 16+ and exit 0 |
 | `echo "$DISPLAY"` | The real display for manual checks; automated GUI checks supply their own private Xvfb |
 

@@ -49,6 +49,13 @@ scripts/build --check         # build, run it, require exit 0 with silent output
 scripts/build --profile minimal --check
 ```
 
+If the installed `blood` is newer than the checkout pin (for example Blood 0.0.23), it refuses the 0.0.22 `toolchain` pin. Either raise the pin in `workspace.blood` deliberately, or select the pinned toolchain for the command:
+
+```bash
+BLOOD_TOOLCHAIN=0.0.22 scripts/build --check
+BLOOD_TOOLCHAIN=0.0.22 blood test
+```
+
 `scripts/build` exit codes are `0` success, `2` usage and `3` build or smoke failure. `--dev`, `--json`, `--quiet`, `--plain`, `--details`, `-o PATH` and `--profile daily|minimal` are documented in `scripts/build --help`.
 
 ## Install side-by-side

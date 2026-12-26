@@ -827,6 +827,18 @@ Change: `native/x11.c` gained `bitty_x11_wait`, one `poll` over the X connection
 - Regressions: `blood test` (`picked=87 passed=87`), `blood check`, `blood lint` (0 findings), `scripts/check --plain --json` (`failures:0`), `scripts/bench --xvfb --self-check` (17 passed), and `window_check`, `render_check`, `input_check`, `history_check`, `appearance_check`, `fibonacci_check`, `graphics_check`, `session_check` and `tests/tmux.sh` each exited 0. Every X run used a private `xvfb-run -a` display and `BITTY_BENCH_PRIVATE_X=1`; the owner's `DISPLAY=:1` was never used.
 - Residual limits: while Bitty owns a PRIMARY/CLIPBOARD selection it caps the sleep at 10 ms, because external selection requests arrive on the clipboard display's own connection that this loop cannot poll; a session that owns no selection blocks fully. Clipboard, Xft and multi-monitor behavior on the real desktop, plus normal-Fish idle load, remain owner checks. The harness depends on Linux `/proc` and Xvfb, and the release-gate box stays open until the owner's real-desktop runs.
 
+### Tmux harness delivery merge and full sweep (2026-12-26)
+
+The tmux determinism change (`161eeef`, test tooling only: `tests/tmux_check.py`, `tests/tmux.sh`, one plan block) was merged fast-forward onto `b89ba19` and pushed; `git ls-remote origin refs/heads/main` equals the local HEAD afterwards.
+
+- Orchestrator reruns in the worker worktree, then on `main`: `tests/tmux.sh --plain` passed on ten consecutive runs (rc 0 each, load 4.8), a `--json` run recorded every step with `clean_first_try: true`, `DISPLAY=:1` was refused with rc 4, and `--self-check` proved the retry path (one dropped Alt+W -> rc 0 with one retry; two dropped -> rc 3 with the real count mismatch).
+- Full harness sweep on the pushed `main`: window, render, input, history, appearance, fibonacci (1600x1000), graphics, session, idle (0 switches / 0 ticks in 3 s), tmux twice and the bench self-check (17 passed) all exited 0, as did `tests/delivery_check.py`.
+- `blood check` rc 0, `blood test` `picked=87 executed=87 passed=87 failed=0`, `blood lint` 0 findings, `scripts/check --plain --json` rc 0 with `{"ok":true,"profile":"all","failures":0}`.
+- Delivery determinism is now explicit: each send is confirmed within 1.5 s and retried at most once; state-changing keys are resent only after the root-bound `M-z` heartbeat proves tmux already passed the key in the same FIFO stream, idempotent proof bindings are rescanned, and rename typing and detach wait for real readiness (`#{client_key_table}` = `prefix`, prompt-swallowed heartbeat) instead of fixed sleeps. The 2.7 s runtime replaces the previous 5.3 s of fixed waits.
+- Residual risk: a binding that fires late (after the 1.5 s confirm window but with the heartbeat already fired) could be applied twice; the widened count then fails the step with the observed value rather than passing silently. The heartbeat's prompt-swallow assumption is tmux 3.4 only.
+
+Toolchain drift (environment, not code): the installed `blood` is now 0.0.23, which rejects the checkout's `toolchain: "0.0.22"` pin unless `BLOOD_TOOLCHAIN=0.0.22` is set. Every verification run above used that override. `README.md` and `docs/smoke-tests.md` now state the override; raising the pin to 0.0.23 stays an owner decision because it needs a `scripts/vendor` resync and digest re-verification.
+
 ### Tmux harness determinism (2026-12-26)
 
 Hypothesis: the lossy step is one synthetic `XSendEvent` key occasionally not applied, not tmux parsing or Bitty's ordinary input path, which isolated runs already found reliable (100/100 and 200/200). The earlier 7/10 result predates `b89ba19`, so this base re-measured before changing the harness.
