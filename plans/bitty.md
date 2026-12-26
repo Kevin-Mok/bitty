@@ -232,7 +232,7 @@ The Banger checkout was clean at `b55e9d3`. `git rev-list --left-right --count o
 - [x] graphics
 - [ ] banger
 - [x] integration
-- [ ] profiles
+- [x] profiles
 - [ ] optimize
 - [ ] delivery
 
@@ -659,9 +659,40 @@ Accepted risks:
 - Banger checks `KITTY_WINDOW_ID` before `BITTY_GRAPHICS`, so a Bitty launched from Kitty makes Banger advertise images (the same protocol, so this is correct), and an unrelated stale `KITTY_WINDOW_ID` inherited into Bitty would also be read as Kitty support. Bitty does not remove `KITTY_WINDOW_ID`.
 - End-to-end Banger image previews inside Bitty are not automated here; the card proves the exported variable and re-runs Banger's five-case unit test plus its release build. Banger's checkout stays local-only.
 
+### Profiles card evidence
+
+Verified 2026-12-25 on Linux x86-64 with `blood 0.0.22`, Clang 19 and `rsync`. Builds used no display; the functional regressions below used a private `xvfb-run -a` display.
+
+- RED: `scripts/build --profile minimal` exited 2 with `error: unknown argument: --profile (try --help)`, and `scripts/check` was missing so it exited 127 before implementation.
+- Builds: `scripts/build --profile minimal --check --json` exited 0 with `"flavor":"minimal"`, `"ok":true`, a silent 0-byte stdout/stderr smoke run and `target/bitty-minimal`; `scripts/build --profile daily --check --json` exited 0 the same way for `target/bitty`.
+- Acceptance: `scripts/check --plain --json` exited 0 with `{"ok":true,"profile":"all","failures":0}` and 15 passing steps.
+  * Daily `readelf -d target/bitty` NEEDED entries include `libpng16.so.16` and `libz.so.1`; `strings` contains the selection-owner `TARGETS` atom.
+  * Minimal `readelf -d target/bitty-minimal` NEEDED entries are only `libX11`, `libXft`, `libXrender` and `libc`; `libpng16` and `libz.so` are absent, and `nm -D --undefined-only` imports no `png_` symbol.
+  * Minimal `strings` has no `TARGETS` atom, so the X11 selection owner is compiled out rather than merely unreferenced.
+  * Both profiles passed `blood check`, `blood test` and `blood lint` in their own trees; the minimal tree is the staged overlay at `.profiles/minimal/work`.
+- Non-vacuity: the daily assertions in the same run prove each minimal absence check can fail. `xvfb-run -a ... python3 tests/graphics_check.py --binary target/bitty-minimal --plain` exited 3 with `[fail] image 1 painted 0 fixture pixels, want >= 40000`, while the daily binary exited 0 with `[ok] Kitty PNG fixtures transmit, display, resize, hide and free`.
+- Regressions: `env -u DISPLAY blood test` exited 0 (`picked=87 passed=87 failed=0`); `scripts/bench --xvfb --self-check` exited 0 with `13 passed`.
+- Pre-existing flake, not caused by this card: `tests/session_check.py` intermittently exits 3 with `[fail] could not read the shell <pid> environment` because it writes `touch <proof>\nexit\n` and then reads `/proc/<pid>/environ`, which can race the exiting Fish. On this tree it passed 2 of 3 runs, and a pristine `git archive HEAD` checkout passed 2 of 3 runs with the same failure. Recorded in `tasks/lessons.md`.
+
+Implementation notes and deviations:
+
+- `scripts/build` gained `--profile daily|minimal`. Daily is the default and builds the checkout in place. Minimal stages the tree under `.profiles/minimal/work` with `rsync`, overlays the tracked `profiles/minimal/` files, and builds there, so the two profiles cannot share stale native objects and the working tree is never mutated.
+- `profiles/minimal/native/package.blood` keeps every `bitty_*` FFI symbol and drops `png16`/`z` from the Linux link. `profiles/minimal/native/png.c` returns `PNG_ERR_FORMAT` for PNG payloads, and `profiles/minimal/native/clipboard.c` returns a non-zero fake handle with fail-closed transfers, so the session still starts without a second X connection.
+- `scripts/check` is the acceptance harness: it builds both profiles with `--check`, asserts the direct NEEDED entries and selection-owner string in each binary, then runs `blood check`, `blood test` and `blood lint` in each source tree. Exit codes are 0 pass, 2 usage, 3 failure.
+- `.gitignore` now covers `.blood/`, `target/`, `.profiles/`, `.harness/`, `.pytest_cache/` and `tests/__pycache__/`.
+- `app/config.blood` was left unchanged: the profile switch lives in the native link inputs and stub sources, so no runtime-setting constant was needed. `profiles/minimal/` and `tasks/lessons.md` are declared additions beyond the card's four owned paths.
+
+Accepted risks:
+
+- The minimal profile still compiles Blood's image protocol plumbing (`app/images.blood` and the VT Kitty store); only the libpng/zlib dependency and the decode implementation are excluded. Raw RGBA/RGB payloads therefore still display without the native PNG decoder, and a PNG transfer is refused at decode time.
+- The staged minimal tree is deleted and rebuilt on every build, so a minimal build pays a cold Blood compile instead of reusing the daily cache. It is 8,192 bytes smaller than the daily binary (`1,592,240` vs `1,600,432`), and size is not a release gate.
+- `scripts/check` asserts direct `NEEDED` entries, not `ldd`: `libfreetype` pulls `libpng16` transitively through `libXft`, so `ldd` alone cannot distinguish a direct image dependency.
+- `rsync` is now a minimal-profile build requirement; a checkout without it fails with an actionable exit 3.
+- The flaky `tests/session_check.py` environment read remains unfixed and belongs to the harness, not this card.
+
 ### Review notes
 
-Next, implement the `profiles` card. Keep the Kitty PNG path, the `BITTY_GRAPHICS` export with its tmux guard, tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
+The `profiles` card landed. The `optimize` card is next, then `delivery`. Keep the Kitty PNG path, the `BITTY_GRAPHICS` export with its tmux guard, tmux forwarding, `TmuxCopy` sequence, per-pane scrollback/selection/clipboard and Fibonacci host shortcuts intact. Re-check orphan cleanup when panes close or the window exits.
 
 ### Banger card evidence (local only)
 

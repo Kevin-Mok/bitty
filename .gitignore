@@ -1,0 +1,11 @@
+# Blood build cache and generated output.
+.blood/
+target/
+
+# `scripts/build --profile minimal` staged profile trees.
+.profiles/
+
+# Local benchmark data and private progress logs.
+.harness/
+.pytest_cache/
+tests/__pycache__/

@@ -1,0 +1,20 @@
+/// Minimal profile native surface: `scripts/build --profile minimal` overlays this
+/// manifest onto a staged checkout. It keeps the X11, Xft and Xrender link inputs
+/// the terminal needs and drops the optional image dependency (`png16`, `z`).
+/// `png.c` and `clipboard.c` are replaced by the profile's own stubs.
+Package {
+    name: "native"
+    src: "."
+    ffi: Ffi {
+        symbols: ["bitty_x11_*", "bitty_render_*", "bitty_clipboard_*", "bitty_png_*"]
+        linux: Link {
+            c_sources: ["x11.c", "render.c", "clipboard.c", "png.c"]
+            include_dirs: ["."]
+            c_flags: ["-I/usr/include/freetype2", "-DBITTY_PROFILE_MINIMAL=1"]
+            libs: ["X11", "Xft", "Xrender"]
+        }
+    }
+    batches: [
+        Batch { name: "native", include: ["native/*.blood"] }
+    ]
+}

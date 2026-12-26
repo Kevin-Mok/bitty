@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Build the Bitty release executable (Blood 0.0.22) and smoke-check it.
+# Build the Bitty executable (Blood 0.0.22) and smoke-check it.
 #
 # Usage:
-#   scripts/build                  # release build -> target/bitty
+#   scripts/build                  # daily release build -> target/bitty
 #   scripts/build --check          # build, then run target/bitty and require a clean exit
 #   scripts/build --check --json   # same, machine-readable result on stdout
 #   scripts/build --dev            # unoptimized build
+#   scripts/build --profile minimal # compile-time minimal profile -> target/bitty-minimal
 #   scripts/build -o /tmp/bitty    # custom output path
 #
 # Exit codes: 0 success, 2 usage, 3 build or smoke-check failure.
@@ -13,28 +14,34 @@ set -euo pipefail
 
 prog=scripts/build
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-out="$root/target/bitty"
+out=""
+out_set=0
 check=0
 json=0
 quiet=0
 plain=0
 details=0
-profile=release
+mode=release
+flavor=daily
 smoke_timeout=10
 
 usage() {
     cat <<'USAGE'
-usage: scripts/build [-h] [--check] [--dev] [--json] [--quiet] [--plain] [--details] [-o PATH]
+usage: scripts/build [-h] [--check] [--dev] [--json] [--quiet] [--plain] [--details] [--profile NAME] [-o PATH]
 
-Build the Bitty release executable and optionally smoke-check it.
+Build the Bitty executable and optionally smoke-check it.
 
   --check           after the build, run the binary and require exit 0 with silent output
   --dev             unoptimized build instead of the default release build
+  --profile NAME    compile-time profile: daily (default) or minimal
+                    daily keeps PNG images and clipboard; minimal links neither
+                    libpng nor zlib and stubs the PNG decoder
   --json            print one JSON result object on stdout
   --quiet           suppress success lines (errors still print)
   --plain           ASCII output instead of emoji glyphs
   --details         echo the full Blood build log to stderr
-  -o PATH           output path (default: target/bitty)
+  -o PATH           output path (default: target/bitty, or target/bitty-minimal
+                    for the minimal profile)
   -h, --help        show this help
 
 Exit codes: 0 success, 2 usage, 3 build or smoke-check failure.
@@ -48,7 +55,16 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -h | --help) usage; exit 0 ;;
         --check) check=1; shift ;;
-        --dev) profile=dev; shift ;;
+        --dev) mode=dev; shift ;;
+        --profile)
+            [ $# -ge 2 ] || die_usage "error: --profile needs daily or minimal"
+            flavor=$2
+            shift 2
+            ;;
+        --profile=*)
+            flavor=${1#--profile=}
+            shift
+            ;;
         --json) json=1; shift ;;
         --quiet) quiet=1; shift ;;
         --plain) plain=1; shift ;;
@@ -56,10 +72,12 @@ while [ $# -gt 0 ]; do
         -o)
             [ $# -ge 2 ] || die_usage "error: -o needs a path"
             out=$2
+            out_set=1
             shift 2
             ;;
         -o=*)
             out=${1#-o=}
+            out_set=1
             shift
             ;;
         *)
@@ -67,6 +85,19 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+case "$flavor" in
+    daily | minimal) ;;
+    *) die_usage "error: unknown profile '$flavor' (want daily or minimal)" ;;
+esac
+
+if [ "$out_set" -eq 0 ]; then
+    if [ "$flavor" = minimal ]; then
+        out="target/bitty-minimal"
+    else
+        out="target/bitty"
+    fi
+fi
 
 [ -n "$out" ] || die_usage "error: -o needs a non-empty path"
 case "$out" in
@@ -106,14 +137,34 @@ export BLOOD_CC="$cc"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
+build_root=$root
+if [ "$flavor" = minimal ]; then
+    command -v rsync >/dev/null 2>&1 || die_run "error: rsync not found on PATH (--profile minimal stages a profile tree)"
+    [ -d "$root/profiles/minimal" ] || die_run "error: missing profile overlay at $root/profiles/minimal"
+    stage="$root/.profiles/minimal/work"
+    rm -rf -- "$stage"
+    mkdir -p -- "$stage"
+    set +e
+    rsync -a --exclude .git --exclude .profiles --exclude .harness --exclude target --exclude .blood --exclude .pytest_cache --exclude tests/__pycache__ -- "$root/" "$stage/" >"$tmp/rsync.log" 2>&1
+    rsync_status=$?
+    set -e
+    if [ "$rsync_status" -ne 0 ]; then
+        fail "Profile staging failed (exit $rsync_status)"
+        sed -n '1,40p' "$tmp/rsync.log" >&2
+        exit 3
+    fi
+    cp -a -- "$root/profiles/minimal/." "$stage/"
+    build_root=$stage
+fi
+
 build_log="$tmp/build.log"
 build_args=(build bitty.main -o "$out")
-[ "$profile" = dev ] && build_args=(build --dev bitty.main -o "$out")
+[ "$mode" = dev ] && build_args=(build --dev bitty.main -o "$out")
 
-say "Building $profile binary -> $out"
+say "Building $flavor $mode binary -> $out"
 started=$(date +%s)
 set +e
-(cd -- "$root" && blood "${build_args[@]}" >"$build_log" 2>&1)
+(cd -- "$build_root" && blood "${build_args[@]}" >"$build_log" 2>&1)
 build_status=$?
 set -e
 elapsed=$(( $(date +%s) - started ))
@@ -121,8 +172,8 @@ elapsed=$(( $(date +%s) - started ))
 if [ "$build_status" -ne 0 ]; then
     fail "Build failed (exit $build_status) after ${elapsed}s"
     sed -n '1,80p' "$build_log" >&2
-    [ "$json" -eq 1 ] && printf '{"ok":false,"out":"%s","profile":"%s","build_seconds":%s,"build_exit_code":%s,"check":null}\n' \
-        "$out" "$profile" "$elapsed" "$build_status"
+    [ "$json" -eq 1 ] && printf '{"ok":false,"out":"%s","profile":"%s","flavor":"%s","build_seconds":%s,"build_exit_code":%s,"check":null}\n' \
+        "$out" "$mode" "$flavor" "$elapsed" "$build_status"
     exit 3
 fi
 [ -f "$out" ] && [ -x "$out" ] || { fail "Build produced no executable at $out"; exit 3; }
@@ -165,15 +216,15 @@ if [ "$check" -eq 1 ]; then
     check_stderr_bytes=$stderr_bytes
 
     if [ "$check_status" = fail ]; then
-        [ "$json" -eq 1 ] && printf '{"ok":false,"out":"%s","profile":"%s","build_seconds":%s,"check":{"ok":false,"exit_code":%s,"stdout_bytes":%s,"stderr_bytes":%s}}\n' \
-            "$out" "$profile" "$elapsed" "$check_exit" "$check_stdout_bytes" "$check_stderr_bytes"
+        [ "$json" -eq 1 ] && printf '{"ok":false,"out":"%s","profile":"%s","flavor":"%s","build_seconds":%s,"check":{"ok":false,"exit_code":%s,"stdout_bytes":%s,"stderr_bytes":%s}}\n' \
+            "$out" "$mode" "$flavor" "$elapsed" "$check_exit" "$check_stdout_bytes" "$check_stderr_bytes"
         exit 3
     fi
 fi
 
 if [ "$json" -eq 1 ]; then
-    printf '{"ok":true,"out":"%s","profile":"%s","build_seconds":%s,"check":{"ok":%s,"exit_code":%s,"stdout_bytes":%s,"stderr_bytes":%s}}\n' \
-        "$out" "$profile" "$elapsed" \
+    printf '{"ok":true,"out":"%s","profile":"%s","flavor":"%s","source_root":"%s","build_root":"%s","build_seconds":%s,"check":{"ok":%s,"exit_code":%s,"stdout_bytes":%s,"stderr_bytes":%s}}\n' \
+        "$out" "$mode" "$flavor" "$root" "$build_root" "$elapsed" \
         "$([ "$check_status" = pass ] && printf true || printf false)" \
         "$check_exit" "$check_stdout_bytes" "$check_stderr_bytes"
 else

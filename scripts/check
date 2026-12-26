@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Verify the Bitty compile-time profiles.
+#
+# The daily profile keeps every optional dependency. The minimal profile links
+# no libpng and no zlib and compiles stub PNG/clipboard surfaces, so a stripped
+# image build cannot silently drag the optional image stack back in. Each
+# profile is built through `scripts/build`, smoke-checked, and then checked,
+# tested and linted in its own source tree.
+#
+# Usage:
+#   scripts/check                    # both profiles
+#   scripts/check --profile daily
+#   scripts/check --profile minimal
+#   scripts/check --json             # machine-readable summary
+#
+# Exit codes: 0 all checks pass, 2 usage, 3 any check failed.
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+profile=all
+json=0
+quiet=0
+plain=0
+failures=0
+
+usage() {
+    cat <<'USAGE'
+usage: scripts/check [-h] [--profile all|daily|minimal] [--json] [--quiet] [--plain]
+
+Build and verify Bitty's compile-time profiles.
+
+  --profile NAME   all (default), daily or minimal
+  --json           print one JSON summary object on stdout
+  --quiet          suppress success lines (errors still print)
+  --plain          ASCII output instead of emoji glyphs
+  -h, --help       show this help
+
+Exit codes: 0 all checks pass, 2 usage, 3 any check failed.
+USAGE
+}
+
+die_usage() { printf '%s\n' "$*" >&2; exit 2; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h | --help) usage; exit 0 ;;
+        --profile)
+            [ $# -ge 2 ] || die_usage "error: --profile needs all, daily or minimal"
+            profile=$2
+            shift 2
+            ;;
+        --profile=*)
+            profile=${1#--profile=}
+            shift
+            ;;
+        --json) json=1; shift ;;
+        --quiet) quiet=1; shift ;;
+        --plain) plain=1; shift ;;
+        *) die_usage "error: unknown argument: $1 (try --help)" ;;
+    esac
+done
+
+case "$profile" in
+    all | daily | minimal) ;;
+    *) die_usage "error: unknown profile '$profile' (want all, daily or minimal)" ;;
+esac
+
+if [ "$plain" -eq 1 ]; then
+    tag_ok='[ok]'
+    tag_fail='[fail]'
+else
+    tag_ok='✅'
+    tag_fail='❌'
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+say() { [ "$quiet" -eq 1 ] || printf '%s %s\n' "$tag_ok" "$*" >&2; }
+bad() { printf '%s %s\n' "$tag_fail" "$*" >&2; failures=$((failures + 1)); }
+
+run() {
+    local label=$1 log=$2
+    shift 2
+    set +e
+    "$@" >"$log" 2>&1
+    local status=$?
+    set -e
+    if [ "$status" -ne 0 ]; then
+        bad "$label failed (exit $status)"
+        sed -n '1,60p' "$log" >&2
+        return 1
+    fi
+    say "$label"
+    return 0
+}
+
+present() {
+    local label=$1 pattern=$2 file=$3
+    set +e
+    grep -q -- "$pattern" "$file"
+    local status=$?
+    set -e
+    if [ "$status" -ne 0 ]; then
+        bad "$label (missing '$pattern')"
+        return 0
+    fi
+    say "$label"
+}
+
+absent() {
+    local label=$1 pattern=$2 file=$3
+    set +e
+    grep -q -- "$pattern" "$file"
+    local status=$?
+    set -e
+    if [ "$status" -eq 0 ]; then
+        bad "$label (found '$pattern')"
+        return 0
+    fi
+    say "$label"
+}
+
+check_daily() {
+    local bin=$root/target/bitty
+    run "daily build and smoke check" "$tmp/daily-build.log" \
+        "$root/scripts/build" --profile daily --check --quiet || return 0
+    readelf -d "$bin" >"$tmp/daily-needed.txt" 2>&1 || true
+    strings "$bin" >"$tmp/daily-strings.txt" 2>&1 || true
+    present "daily binary links libpng" "libpng16" "$tmp/daily-needed.txt"
+    present "daily binary links zlib" "libz\.so" "$tmp/daily-needed.txt"
+    present "daily binary keeps the selection owner" "^TARGETS$" "$tmp/daily-strings.txt"
+    run "daily blood check" "$tmp/daily-check.log" \
+        bash -c 'cd -- "$1" && exec blood check' _ "$root" || return 0
+    run "daily blood test" "$tmp/daily-test.log" \
+        bash -c 'cd -- "$1" && exec blood test' _ "$root" || return 0
+    run "daily blood lint" "$tmp/daily-lint.log" \
+        bash -c 'cd -- "$1" && exec blood lint' _ "$root"
+}
+
+check_minimal() {
+    local bin=$root/target/bitty-minimal
+    local stage=$root/.profiles/minimal/work
+    run "minimal build and smoke check" "$tmp/minimal-build.log" \
+        "$root/scripts/build" --profile minimal --check --quiet || return 0
+    readelf -d "$bin" >"$tmp/minimal-needed.txt" 2>&1 || true
+    nm -D --undefined-only "$bin" >"$tmp/minimal-nm.txt" 2>&1 || true
+    strings "$bin" >"$tmp/minimal-strings.txt" 2>&1 || true
+    absent "minimal binary omits libpng" "libpng16" "$tmp/minimal-needed.txt"
+    absent "minimal binary omits zlib" "libz\.so" "$tmp/minimal-needed.txt"
+    absent "minimal binary imports no png symbols" "png_" "$tmp/minimal-nm.txt"
+    absent "minimal binary omits the selection owner" "^TARGETS$" "$tmp/minimal-strings.txt"
+    [ -d "$stage" ] || { bad "minimal profile stage missing: $stage"; return 0; }
+    run "minimal blood check" "$tmp/minimal-check.log" \
+        bash -c 'cd -- "$1" && exec blood check' _ "$stage" || return 0
+    run "minimal blood test" "$tmp/minimal-test.log" \
+        bash -c 'cd -- "$1" && exec blood test' _ "$stage" || return 0
+    run "minimal blood lint" "$tmp/minimal-lint.log" \
+        bash -c 'cd -- "$1" && exec blood lint' _ "$stage"
+}
+
+if [ "$profile" = all ] || [ "$profile" = daily ]; then
+    check_daily
+fi
+if [ "$profile" = all ] || [ "$profile" = minimal ]; then
+    check_minimal
+fi
+
+if [ "$json" -eq 1 ]; then
+    ok=false
+    [ "$failures" -eq 0 ] && ok=true
+    printf '{"ok":%s,"profile":"%s","failures":%s}\n' "$ok" "$profile" "$failures"
+fi
+
+if [ "$failures" -ne 0 ]; then
+    printf '%s %s profile check(s) failed\n' "$tag_fail" "$failures" >&2
+    exit 3
+fi
+exit 0
